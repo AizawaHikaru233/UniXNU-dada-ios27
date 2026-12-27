@@ -473,7 +473,7 @@ static unsigned gExtraBank;
 static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,
                               uint64_t dma, uint64_t bytes, unsigned startFromTop = 0)
 {
-  uintptr_t smmu = mapPhys (0x15000000ULL, 0xd0000, keep);
+  uintptr_t smmu = mapPhys (0x15000000ULL, 0x100000, keep);
   if (!smmu) {
     panic ("NATIVE_UFS smmu: map failed");
   }
@@ -947,14 +947,14 @@ void NativeUfs::inspectSmmu (void)
 void NativeUfs::inspectContextBanks (void)
 {
   OSSharedPtr<IOMemoryMap> map;
-  uintptr_t smmu = mapPhys (0x15000000ULL, 0xd0000, map);
+  uintptr_t smmu = mapPhys (0x15000000ULL, 0x100000, map);
   if (!smmu) {
     panic ("NATIVE_UFS cb: map failed");
   }
   uint32_t idr1 = read32 (smmu, 0x24);
   unsigned numCb = idr1 & 0xff;
   unsigned globalPages = 1U << (((idr1 >> 28) & 7) + 1);
-  if (globalPages > 128 || numCb > 128 || (globalPages + numCb) * 0x1000 > 0xd0000) {
+  if (globalPages > 128 || numCb > 128 || (globalPages + numCb) * 0x1000 > 0x100000) {
     panic ("NATIVE_UFS cb: unexpected geometry idr1=%08x", idr1);
   }
   unsigned cbarZero = 0, sctlrZero = 0, mSet = 0, bothZero = 0;
@@ -1791,7 +1791,7 @@ static bool hostBringUp (const char **why)
         if (r[0] != 0xffffffffU || ((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)) continue;
         const uint32_t s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;
         r[0] = i | (bank << 16); r[1] = smr; r[2] = s2cr;
-        if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= 0xd0000) {
+        if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= 0x100000) {
           const uintptr_t cb = s + (pages + bank) * 4096;
           r[3] = read32 (s, 0x1000 + 4 * bank); r[4] = read32 (s, 0x1800 + 4 * bank);
           r[5] = read32 (cb, 0x0); r[6] = read32 (cb, 0x20); r[7] = read32 (cb, 0x24); r[8] = read32 (cb, 0x30);

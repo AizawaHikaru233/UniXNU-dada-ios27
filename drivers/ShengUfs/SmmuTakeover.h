@@ -39,7 +39,7 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
   unsigned banks = idr1 & 255;
   p.pages = 1U << (((idr1 >> 28) & 7) + 1);
   if ((idr1 >> 31) || !count || p.pages > 128 || banks < 2 || banks > 128 ||
-      (p.pages + banks) * 4096 > 0xd0000) {
+      (p.pages + banks) * 4096 > 0x100000) {
     p.error = "unsupported SMMU geometry"; return p;
   }
   if (count > 128) count = 128; // Firmware's reliably accessible groups only.
@@ -57,7 +57,9 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
     bool match = ((smr ^ stream) & 0xffff & ~mask) == 0;
     bool translates = ((s2cr >> 16) & 3) == 0;
     bool ourBank = translates && (s2cr & 255) == p.bank;
-    bool canMove = translates && (s2cr & 255) < banks && (s2cr & 255) + movable >= banks;
+    // Allow moving a firmware-owned translating entry (e.g. Xiaomi 15 SM8750 ABL maps UFS stream 0x60
+    // onto bank 1 with SCTLR.M=1) onto our clean top-down bank p.bank without touching bank 1.
+    bool canMove = translates && (s2cr & 255) < banks;
     if (match) {
       ++matches;
       if (matches > 1 || mask || (!ourBank && !canMove)) {
