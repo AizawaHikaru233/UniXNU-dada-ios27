@@ -194,9 +194,15 @@ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
         raise SystemExit('Failed to match tmp_next_use in ir3_spill.c')
     stxt = stxt.replace(old_tmp, new_tmp, 1)
 
-    old_end = '''   ralloc_free(tmp_next_use);
+    old_end = '''      foreach_block_rev (block, &ir->block_list) {
+         progress |= compute_block_next_distance(ctx, block, tmp_next_use);
+      }
+   }
 }'''
-    new_end = '''   ralloc_free(tmp_next_use);
+    new_end = '''      foreach_block_rev (block, &ir->block_list) {
+         progress |= compute_block_next_distance(ctx, block, tmp_next_use);
+      }
+   }
    return true;
 }'''
     if old_end not in stxt:
