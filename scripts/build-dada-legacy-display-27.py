@@ -325,9 +325,9 @@ native_adreno = os.environ.get('XNU_NATIVE_ADRENO', '0') == '1'
 adreno_stubs = '' if native_adreno else '''
 // Strong stubs for optional GPU/trace weak imports referenced by NativeLegacyDisplay.cpp when
 // CONFIG_XNU_NATIVE_ADRENO is disabled so the arm64e chained-fixup link emits zero unresolved weak imports.
-extern "C" volatile uint32_t native_adreno_method_stats[22][4];
+extern "C" volatile uint32_t native_adreno_method_stats[22][4] = {};
 extern "C" uint32_t native_adreno_submit_count(void) {return 0;}
-extern "C" volatile uint64_t native_adreno_fence_wake[8];
+extern "C" volatile uint64_t native_adreno_fence_wake[8] = {};
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,void *) {return false;}
@@ -369,6 +369,9 @@ volatile int32_t native_haptics_stats[10] = {};
 volatile uint32_t native_external_display_active = 0;
 volatile uint32_t sheng_system_sleeping = 0;
 bool sheng_sched_has_active_gpu_render(void) { return false; }
+bool fuxi_board_clock_monotonic_active(void) { return false; }
+int fuxi_board_clock_monotonic_usecs(uint64_t[2]) { return -1; }
+int qcom_camera_dbg_cmd(const char *, char *, uint32_t) { return -1; }
 }
 '''
 
