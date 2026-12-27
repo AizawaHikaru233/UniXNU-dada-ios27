@@ -1,0 +1,112 @@
+name: Build iOS 27.0.1 arm64e kernel (dada)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out device repo (UniXNU-dada-ios27)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out UniXNU (with submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          submodules: recursive
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Select newest Xcode 26
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
+          fi
+          echo "Using Xcode: $XCODE_APP"
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_APP/Contents/Developer" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_APP/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install host tools
+        run: |
+          brew install cmake ninja
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Configure local SoC path and weak ArmCpu hooks
+        run: |
+          cat > device/local.toml <<TOML
+          [[source]]
+          name = "sm8750"
+          kind = "soc"
+          local = "${{ github.workspace }}/device/soc/sm8750"
+          TOML
+
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU/drivers/ArmCpu/ArmCpu.cpp')
+          txt = p.read_text()
+          old = (
+              'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+              'extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));\n'
+              'extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
+              'extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));'
+          )
+          new = (
+              'extern "C" __attribute__((weak)) volatile uint32_t native_legacy_panel_off = 0;\n'
+              'extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;\n'
+              'extern "C" __attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;\n'
+              'extern "C" __attribute__((weak)) bool sheng_sched_has_active_gpu_render (void) { return false; }'
+          )
+          if old in txt:
+              p.write_text(txt.replace(old, new, 1))
+              print("Patched ArmCpu.cpp weak defaults")
+          PY
+
+      - name: Defconfig, fetch sources, and fetch iOS 27.0.1 (24A446) kernelcache
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu defconfig dada_ios27_defconfig -D ../device
+          ./unixnu fetch -D ../device
+          ./unixnu ipsw fetch -D ../device
+          ls -lh out/ipsw/24A446/
+
+      - name: Build iOS 27.0.1 arm64e kernel (Xcode + LTO fileset reference)
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_KERNELCACHE: ${{ github.workspace }}/UniXNU/out/ipsw/24A446/kernelcache.decompressed
+        run: |
+          ./unixnu build kernel -D ../device -j "$(sysctl -n hw.ncpu)"
+          echo "=== Prelink summary ==="
+          tail -n 35 out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/logs/prelink.log || true
+          ls -lh out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/kernel/
+
+      - name: Upload kernel.macho & prelink logs (private artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dada-ios27-kernel-xcode
+          retention-days: 3
+          path: |
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/kernel/kernel.macho
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/kernel/kernel.json
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/logs/prelink.log
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/logs/kernel.log

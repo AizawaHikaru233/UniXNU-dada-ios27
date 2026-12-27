@@ -1,0 +1,4 @@
+fuxi-platform-sleep.patch
+fuxi-psci-idle.patch
+fuxi-ios27-bringup.patch
+fuxi-window-memory-excluded-ranges.patch
