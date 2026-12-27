@@ -2,6 +2,15 @@ name: Build iOS 27.0.1 arm64e kernel (dada)
 
 on:
   workflow_dispatch:
+    inputs:
+      build_root_image:
+        description: "Also decrypt V57AP OS/SystemOS AEA images and build sparse SHNGROOT image (Phase 2)"
+        type: boolean
+        default: false
+      root_partition_gib:
+        description: "Target partition size in GiB when build_root_image=true (e.g. 32 or 64)"
+        type: string
+        default: "32"
 
 permissions:
   contents: read
@@ -14,7 +23,7 @@ env:
 jobs:
   build:
     runs-on: macos-26
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - name: Check out device repo (UniXNU-dada-ios27)
         uses: actions/checkout@v4
@@ -42,13 +51,17 @@ jobs:
 
       - name: Install host tools
         run: |
-          brew install cmake ninja
+          brew install cmake ninja llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          if [ "${{ inputs.build_root_image }}" = "true" ]; then
+            brew install blacktop/tap/ipsw
+          fi
 
-      - name: Configure local SoC path and weak ArmCpu hooks
+      - name: Configure local SoC path
         run: |
           cat > device/local.toml <<TOML
           [[source]]
@@ -56,27 +69,6 @@ jobs:
           kind = "soc"
           local = "${{ github.workspace }}/device/soc/sm8750"
           TOML
-
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('UniXNU/drivers/ArmCpu/ArmCpu.cpp')
-          txt = p.read_text()
-          old = (
-              'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
-              'extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));\n'
-              'extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
-              'extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));'
-          )
-          new = (
-              'extern "C" __attribute__((weak)) volatile uint32_t native_legacy_panel_off = 0;\n'
-              'extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;\n'
-              'extern "C" __attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;\n'
-              'extern "C" __attribute__((weak)) bool sheng_sched_has_active_gpu_render (void) { return false; }'
-          )
-          if old in txt:
-              p.write_text(txt.replace(old, new, 1))
-              print("Patched ArmCpu.cpp weak defaults")
-          PY
 
       - name: Defconfig, fetch sources, and fetch iOS 27.0.1 (24A446) kernelcache
         working-directory: UniXNU
@@ -88,7 +80,7 @@ jobs:
           ./unixnu ipsw fetch -D ../device
           ls -lh out/ipsw/24A446/
 
-      - name: Build iOS 27.0.1 arm64e kernel (Xcode + LTO fileset reference)
+      - name: Build iOS 27.0.1 arm64e kernel (Xcode + LTO + DadaUfs + V57AP Display/AES/KeyStore)
         working-directory: UniXNU
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -98,8 +90,29 @@ jobs:
           echo "=== Prelink summary ==="
           tail -n 35 out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/logs/prelink.log || true
           ls -lh out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/kernel/
+          ls -lh out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/tree/build/sheng-source-storage/root-policies.bin || true
 
-      - name: Upload kernel.macho & prelink logs (private artifact)
+      - name: Optional Phase 2 - Build decrypted SHNGROOT userdata image
+        if: ${{ inputs.build_root_image == true }}
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ROOT_GIB: ${{ inputs.root_partition_gib }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          p = pathlib.Path('../device/board.toml')
+          gib = int(os.environ.get('ROOT_GIB') or '32')
+          blocks = gib * 1024 * 1024 * 1024 // 4096
+          txt = p.read_text()
+          if '[userdata]' not in txt:
+              txt += f'\n[userdata]\nfirst_lba = 0\nlast_lba = {blocks - 1}\nlba_bytes = 4096\n'
+              p.write_text(txt)
+          PY
+          ./unixnu userdata -D ../device
+          ls -lh out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/userdata/
+
+      - name: Upload kernel.macho, root-policies.bin & prelink logs (private artifact)
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -108,5 +121,8 @@ jobs:
           path: |
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/kernel/kernel.macho
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/kernel/kernel.json
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/tree/build/sheng-source-storage/root-policies.bin
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/tree/build/native-legacy-display/build-report.json
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/logs/prelink.log
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/logs/kernel.log
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/userdata/userdata-root.json

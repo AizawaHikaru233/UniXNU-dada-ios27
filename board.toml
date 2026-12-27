@@ -16,8 +16,14 @@ page_size = 4096
 include = [
   "ArmDTPlatform",
   "ArmCpu",
+  "SoftwareAES",
   "XnuPrelink",
   "DarwinBoot",
+  "ShengUfs",
+  "VerifiedRoot",
+  "RamBlock",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
 ]
 
 [kernel]
@@ -30,8 +36,15 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+  "device:scripts/build-dada-legacy-display-27.py --pagesize 4096",
   "build-fileset-release-reference.py --tree . --lto",
 ]
+
+[kernel.embedded_components]
+SoftwareAES = "device:scripts/build-dada-legacy-display-27.py"
 
 [kernel.prelink]
 kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"
@@ -85,9 +98,10 @@ volume = "DADA27ESP"
 size_mib = 144
 loader = "firmware"
 timeout = 0
-title = "dada iOS 27.0.1 (arm64e) first boot"
+title = "dada iOS 27.0.1 (arm64e) Phase 1 bring-up"
 dram_size = "0x80000000"
 panic_screen = true
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 kernel_args = [
   "-v",
   "use_contiguous_hint=0",
@@ -99,6 +113,14 @@ kernel_args = [
   "-no_slto_panic",
   "panic_on_crash_disabled=1",
   "ml-timeout-lock-panic-scale=40",
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "native-ufs-diagnostics=1",
+  "offline-legacy-phase=4",
+  "dpu=0",
+  "dpu-scanout=0",
+  "fb-gpu=0",
+  "log=0",
 ]
 
 [payload.adt]
@@ -107,6 +129,7 @@ owned_memory_size = "0x80000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 unique_chip_id = "required"
+loader_inputs = true
 
 [adt]
 [adt.chosen.u32]
