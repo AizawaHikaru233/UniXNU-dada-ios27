@@ -39,7 +39,7 @@ archives = [
   "component:ShengUfs",
   "component:RamBlock",
   "component:AppleKeyStoreState",
-  "device:scripts/build-dada-legacy-display-27.py --pagesize 4096",
+  "device:scripts/build-dada-legacy-display-27.py",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 
