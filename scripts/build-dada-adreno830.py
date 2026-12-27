@@ -262,10 +262,13 @@ def main():
     cxx_record, c_record = load_record(CXX_RECORD), load_record(C_RECORD)
     sdk = subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], check=True, capture_output=True, text=True).stdout.strip()
 
-    kits = {name: ROOT / 'kits' / name for name in ('ArmSmmu4K', 'AdrenoPM4')}
+    kits = {
+        'ArmSmmu4K': DEVICE / 'kits/ArmSmmu4K',
+        'AdrenoPM4': ROOT / 'kits/AdrenoPM4',
+    }
     for name, path in kits.items():
         if not path.is_dir():
-            fail(f'{path} missing; add "{name}" to board.toml [components] include')
+            fail(f'{path} missing')
 
     metal_dir = DEVICE / 'drivers/AdrenoMetal'
     if not (metal_dir / 'OriginalAcceleratorABI.h').is_file():

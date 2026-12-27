@@ -35,7 +35,6 @@ include = [
   "GopFramebuffer",
   "AppleKeyStoreState",
   "AdrenoPM4",
-  "ArmSmmu4K",
 ]
 
 [kernel]
