@@ -464,7 +464,8 @@ extern "C" void sm8550_apps_smmu_unlock(void) {{IOLockUnlock(fuxi_apps_smmu_lock
 extern "C" void sheng_display_standby_notify(bool off) {{
     if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(!off);
 }}
-extern "C" void sheng_display_standby_wait_awake(void) {{}}
+extern "C" bool sheng_display_standby_mmio_ready(void) {{return true;}}
+extern "C" bool sheng_display_standby_wait_awake(void) {{return true;}}
 extern "C" int boot_progress_prepare_scanout(void) {{return 1;}}
 extern "C" void boot_progress_cancel_scanout(void) {{}}
 extern "C" void boot_progress_stage(const char *) {{}}
@@ -482,7 +483,7 @@ import re as _re
 _strong_in_support = {
     'qcom_dsi_backlight_set_level', 'sheng_backlight_set_level', 'sheng_power_mode',
     'sheng_power_read_mode', 'sheng_backlight_lpm_scale', 'native_legacy_surface_copy_value',
-    'sheng_display_standby_notify', 'sheng_display_standby_wait_awake',
+    'sheng_display_standby_notify', 'sheng_display_standby_mmio_ready', 'sheng_display_standby_wait_awake',
     'native_adreno_method_stats', 'native_adreno_submit_count', 'native_adreno_fence_wake',
     'native_adreno_fences', 'native_adreno_fences_detail', 'native_adreno_surface_fence',
     'native_adreno_register_display_wake', 'native_adreno_arm_display_watch',

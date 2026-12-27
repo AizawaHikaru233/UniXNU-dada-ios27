@@ -143,12 +143,22 @@ kernel_args = [
   "native-ufs-diagnostics=1",
   "offline-mobile-graphics-load=1",
   "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=3",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
   "offline-legacy-phase=4",
   "dpu=0",
   "dpu-scanout=0",
   "fb-gpu=0",
+  "fb-bgra=1",
+  "fb-half=2",
   "log=1",
   "data-persist=2",
+  "offline-key-events=1",
+  "aks=1",
+  "aks-sls=3",
   "aks-data-identity=2",
   "aks-keybag=1",
   "owner-dataprotect=1",
@@ -175,6 +185,13 @@ packed_data_ramdisk = true
 persistent_data = true
 
 [adt]
+[adt.root.string]
+"serial-number" = "LQPF2FPNR6"
+"mlb-serial-number" = "HPX244600QXDADA17"
+"model-number" = "MG484"
+"region-info" = "LL/A"
+"regulatory-model-number" = "A3258"
+
 [adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0
 
@@ -186,6 +203,11 @@ model = "V57AP"
 "udid-version" = 2
 "thin-bezel" = 1
 "artwork-device-subtype" = 2622
+"ui-reachability" = 1
+"ui-pip" = 1
+
+[adt.product.bytes]
+"display-corner-radius" = "1800000001000000"
 
 [adt.defaults.u32]
 vmm-present = 1
