@@ -11,6 +11,7 @@ struct RootWindow {
 
 struct RootLayout {
   uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
+  uint64_t oopsFirst, oopsLast;           // optional dedicated "oops" crash-log partition (sda24 on dada)
   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
@@ -124,6 +125,13 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         *why = "GPT partition overlap";
         return false;
       }
+    }
+    // Also record the dedicated "oops" partition (sda24, 16 MiB on Xiaomi 15) if present for lossless UFS logs.
+    if (entry[56] == 'o' && entry[57] == 0 && entry[58] == 'o' && entry[59] == 0 &&
+        entry[60] == 'p' && entry[61] == 0 && entry[62] == 's' && entry[63] == 0 &&
+        entry[64] == 0 && entry[65] == 0) {
+      layout->oopsFirst = entryFirst;
+      layout->oopsLast = entryLast;
     }
     for (unsigned prio = 0; prio < sizeof (candidates) / sizeof (candidates[0]); ++prio) {
       const char *wanted = candidates[prio];

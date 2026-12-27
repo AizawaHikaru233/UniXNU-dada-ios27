@@ -1931,6 +1931,12 @@ struct StoreGeometry {
   uint32_t headerCrc, entriesCrc, entryCount;
 };
 StoreGeometry gStoreGeometry;
+struct OopsGeometry {
+  bool valid;
+  uint64_t first, last;
+};
+OopsGeometry gOopsGeometry;
+bool gLogIsOops;
 uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 // The diagnostic log (log=1): always the last 32 MiB of userdata, so the Data store's place does not depend on logging.
 constexpr uint64_t kLogReserveBlocks = 8192;
@@ -2354,9 +2360,25 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
 {
   const char *reason = "";
   int ok = 0;
-  if (!logMode ()) reason = "off";
-  else if (!gStoreGeometry.valid || !gHost.ready) reason = "no root layout";
+  uint32_t oopsMode = 0;
+  PE_parse_boot_argn ("dada-oops-log", &oopsMode, sizeof (oopsMode));
+  if (!logMode () && oopsMode != 1) reason = "off";
+  else if (!gHost.ready) reason = "ufs host not ready";
   else if (gLogRegionBlocks) reason = "already open";
+  else if (oopsMode == 1 && gOopsGeometry.valid) {
+    const uint64_t oopsBlocks = gOopsGeometry.last - gOopsGeometry.first + 1;
+    // Safety guard: only allow a dedicated small oops partition (2 MiB..64 MiB), never userdata/unixnu.
+    if (oopsBlocks < 512 || oopsBlocks > 16384) reason = "oops partition size out of bounds";
+    else if (!hostLogOpen (gOopsGeometry.first, oopsBlocks)) reason = "oops window refused";
+    else {
+      gLogRegionFirst = gOopsGeometry.first;
+      gLogRegionBlocks = oopsBlocks;
+      gLogIsOops = true;
+      if (firstLba) *firstLba = gOopsGeometry.first;
+      if (blocks) *blocks = oopsBlocks;
+      ok = 1;
+    }
+  } else if (!gStoreGeometry.valid) reason = "no root layout";
   else {
     uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
     uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
@@ -2369,6 +2391,7 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
       else {
         gLogRegionFirst = first;
         gLogRegionBlocks = kLogReserveBlocks;
+        gLogIsOops = false;
         if (firstLba) *firstLba = first;
         if (blocks) *blocks = kLogReserveBlocks;
         ok = 1;
@@ -2392,12 +2415,13 @@ extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *
   return 1;
 }
 
-// The export region below the log window: its size in blocks once the log is open, else 0; writes at a block offset inside it.
-extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks ? kExportBlocks : 0; }
+// The export region below the log window: disabled when logging to the dedicated 16 MiB "oops" partition
+// so writes can never escape [gOopsGeometry.first, gOopsGeometry.last].
+extern "C" uint64_t native_ufs_export_blocks (void) { return (gLogRegionBlocks && !gLogIsOops) ? kExportBlocks : 0; }
 
 extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const void *src)
 {
-  if (!gLogRegionBlocks || !src || !blocks || rel >= kExportBlocks || blocks > kExportBlocks - rel) return 0;
+  if (!gLogRegionBlocks || gLogIsOops || !src || !blocks || rel >= kExportBlocks || blocks > kExportBlocks - rel) return 0;
   const uint64_t base = gLogRegionFirst - kExportBlocks;
   while (blocks) {
     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
@@ -3553,6 +3577,9 @@ bool NativeUfs::startRoot (IOService *provider)
     return false;
   }
   native_ufs_root_step = 3;
+  if (layout->oopsLast >= layout->oopsFirst && layout->oopsFirst > 0) {
+    gOopsGeometry = { true, layout->oopsFirst, layout->oopsLast };
+  }
   if (layout->manifestStatus != 0) {
     static char rejectDetail[160];
     snprintf (rejectDetail, sizeof (rejectDetail),

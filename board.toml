@@ -12,6 +12,16 @@ example = false
 [arch]
 page_size = 4096
 
+[userdata]
+# Dedicated 128 GiB dual-boot "unixnu" GPT partition (33,554,432 x 4096-byte LBAs).
+# Runtime NativeUfs reads the live LUN 0 GPT bounds of "unixnu" automatically.
+first_lba = 0
+last_lba = 33554431
+lba_bytes = 4096
+
+[package]
+unixnu = "../UniXNU"
+
 [components]
 include = [
   "ArmDTPlatform",
@@ -95,10 +105,10 @@ BUILDID_STRING = "dada-ios27"
 
 [payload]
 volume = "DADA27ESP"
-size_mib = 144
+size_mib = 224
 loader = "firmware"
 timeout = 0
-title = "dada iOS 27.0.1 (arm64e) Phase 1 bring-up"
+title = "dada iOS 27.0.1 (arm64e) dual-boot"
 dram_size = "0x80000000"
 panic_screen = true
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
@@ -120,7 +130,16 @@ kernel_args = [
   "dpu=0",
   "dpu-scanout=0",
   "fb-gpu=0",
-  "log=0",
+  "log=1",
+  "dada-oops-log=1",
+  "data-persist=2",
+  "aks-data-identity=2",
+  "aks-keybag=1",
+  "owner-dataprotect=1",
+  "cs-lazy=1",
+  "disable-watchdogd=1",
+  "lite=1",
+  "jetsam-min-mb=256",
 ]
 
 [payload.adt]
@@ -130,6 +149,8 @@ owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 unique_chip_id = "required"
 loader_inputs = true
+packed_data_ramdisk = true
+persistent_data = true
 
 [adt]
 [adt.chosen.u32]

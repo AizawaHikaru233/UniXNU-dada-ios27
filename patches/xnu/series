@@ -1,7 +1,11 @@
-# Xiaomi 15 (dada, SM8750) iOS 27.0.1 (24A446) arm64e XNU patch series
+# Xiaomi 15 (dada, SM8750) iOS 27.0.1 (24A446) arm64e XNU patch series (Phase 2 ready)
 fuxi-platform-sleep.patch
 fuxi-psci-idle.patch
 fuxi-source-storage.patch
 fuxi-ios27-bringup.patch
+fuxi-dyld-pager-source-release.patch
 fuxi-watchdog-policy.patch
+fuxi-jetsam-floor.patch
+fuxi-dataprotect-create.patch
+fuxi-vmm-present-proc-filter.patch
 fuxi-window-memory-excluded-ranges.patch

@@ -1,16 +1,16 @@
-name: Build iOS 27.0.1 arm64e kernel (dada)
+name: Build iOS 27.0.1 arm64e kernel & Phase 2 images (dada)
 
 on:
   workflow_dispatch:
     inputs:
-      build_root_image:
-        description: "Also decrypt V57AP OS/SystemOS AEA images and build sparse SHNGROOT image (Phase 2)"
+      build_phase2_images:
+        description: "Also decrypt V57AP OS/SystemOS, build 96 GiB persistent Data seed, TrustCache, and 128 GiB SHNGROOT sparse image"
         type: boolean
-        default: false
-      root_partition_gib:
-        description: "Target partition size in GiB when build_root_image=true (e.g. 32 or 64)"
+        default: true
+      data_gib:
+        description: "Persistent APFS Data volume size in GiB inside the 128 GiB unixnu partition"
         type: string
-        default: "32"
+        default: "96"
 
 permissions:
   contents: read
@@ -57,7 +57,7 @@ jobs:
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
-          if [ "${{ inputs.build_root_image }}" = "true" ]; then
+          if [ "${{ inputs.build_phase2_images }}" = "true" ]; then
             brew install blacktop/tap/ipsw
           fi
 
@@ -70,7 +70,7 @@ jobs:
           local = "${{ github.workspace }}/device/soc/sm8750"
           TOML
 
-      - name: Defconfig, fetch sources, and fetch iOS 27.0.1 (24A446) kernelcache
+      - name: Defconfig, fetch sources, and fetch iOS 27.0.1 (24A446) base IPSW components
         working-directory: UniXNU
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -79,50 +79,113 @@ jobs:
           ./unixnu fetch -D ../device
           ./unixnu ipsw fetch -D ../device
           ls -lh out/ipsw/24A446/
+          df -h .
 
-      - name: Build iOS 27.0.1 arm64e kernel (Xcode + LTO + DadaUfs + V57AP Display/AES/KeyStore)
+      - name: Bundle StaticTrustCache + Cryptex1,SystemTrustCache
+        working-directory: UniXNU
+        run: |
+          OUT_RT="out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/runtime"
+          mkdir -p "$OUT_RT"
+          python3 - "$OUT_RT/trustcache.bin" <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          from unixnu.cli import parser as cli_parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          cli = cli_parser().parse_args(['build', 'kernel', '-D', '../device'])
+          ctx = Context(cli)
+          src = Ipsw(ctx)
+          tc1 = src.extract('StaticTrustCache')
+          tc2 = src.extract('Cryptex1,SystemTrustCache')
+          subprocess.run([sys.executable, 'scripts/bundle-ipsw-trust.py', sys.argv[1], str(tc1), str(tc2)], check=True)
+          PY
+          ls -lh "$OUT_RT"/trustcache.bin*
+
+      - name: Phase 2 - Build verified .vroot tables, 96 GiB persistent Data seed, and sparse SHNGROOT image
+        if: ${{ inputs.build_phase2_images == true }}
+        working-directory: device
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DATA_GIB: ${{ inputs.data_gib }}
+        run: |
+          WORK="${{ github.workspace }}/UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27"
+          mkdir -p "$WORK/runtime" "$WORK/userdata"
+
+          echo "=== Step 1: Decrypt V57AP OS/SystemOS AEA and build verified .vroot hash tables ==="
+          python3 scripts/prepare-fuxi-root-policies.py --os ios-27.0.1-24A446-v57ap --build-tables --keep-dmg
+          ls -lh "$WORK/fuxi-root/"
+          df -h .
+
+          echo "=== Step 2: Build ${DATA_GIB} GiB persistent APFS Data seed (--skip-setup) & stamp UUID into defconfig ==="
+          python3 scripts/prepare-fuxi-data-seed.py \
+            --os ios-27.0.1-24A446-v57ap \
+            --gib "$DATA_GIB" \
+            --skip-setup \
+            --keep-dmg \
+            --update-defconfig configs/dada_ios27_defconfig \
+            --output "$WORK/runtime/data.dbr" \
+            --report "$WORK/runtime/data.dbr.json"
+          grep CONFIG_XNU_OWNER_DATA_VOLUME_UUID configs/dada_ios27_defconfig
+          ls -lh "$WORK/runtime/data.dbr"
+
+          echo "=== Step 3: Build SHNGROOT v2 userdata-root.img with OS + SystemOS + .vroot tables ==="
+          (cd ../UniXNU && ./unixnu build userdata -D ../device \
+            --object "OS.vroot=$WORK/fuxi-root/OS.vroot" \
+            --object "SystemOS.vroot=$WORK/fuxi-root/SystemOS.vroot")
+
+          echo "=== Step 4: Free decrypted DMGs, convert to Android sparse image, free raw image ==="
+          rm -f ../UniXNU/out/ipsw/24A446/*.dmg ../UniXNU/out/ipsw/24A446/*.dmg.aea
+          df -h .
+          python3 scripts/make-sparse-root-image.py \
+            "$WORK/userdata/userdata-root.img" \
+            "$WORK/userdata/userdata-root-sparse.img"
+          shasum -a 256 "$WORK/userdata/userdata-root-sparse.img" > "$WORK/userdata/userdata-root-sparse.img.sha256"
+          cat "$WORK/userdata/userdata-root-sparse.img.sha256"
+          rm -f "$WORK/userdata/userdata-root.img"
+          ls -lh "$WORK/userdata/"
+          df -h .
+
+      - name: Build iOS 27.0.1 arm64e kernel (Xcode + LTO + DadaUfs + oops log + V57AP Display/AES/KeyStore)
         working-directory: UniXNU
         env:
           GITHUB_TOKEN: ${{ github.token }}
           UNIXNU_KERNELCACHE: ${{ github.workspace }}/UniXNU/out/ipsw/24A446/kernelcache.decompressed
         run: |
+          ./unixnu defconfig dada_ios27_defconfig -D ../device
           ./unixnu build kernel -D ../device -j "$(sysctl -n hw.ncpu)"
           echo "=== Prelink summary ==="
           tail -n 35 out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/logs/prelink.log || true
           ls -lh out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/kernel/
           ls -lh out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/tree/build/sheng-source-storage/root-policies.bin || true
 
-      - name: Optional Phase 2 - Build decrypted SHNGROOT userdata image
-        if: ${{ inputs.build_root_image == true }}
-        working-directory: UniXNU
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          ROOT_GIB: ${{ inputs.root_partition_gib }}
-        run: |
-          python3 - <<'PY'
-          import os, pathlib
-          p = pathlib.Path('../device/board.toml')
-          gib = int(os.environ.get('ROOT_GIB') or '32')
-          blocks = gib * 1024 * 1024 * 1024 // 4096
-          txt = p.read_text()
-          if '[userdata]' not in txt:
-              txt += f'\n[userdata]\nfirst_lba = 0\nlast_lba = {blocks - 1}\nlba_bytes = 4096\n'
-              p.write_text(txt)
-          PY
-          ./unixnu userdata -D ../device
-          ls -lh out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/userdata/
-
-      - name: Upload kernel.macho, root-policies.bin & prelink logs (private artifact)
+      - name: Upload Phase 2 boot bundle (kernel, Data seed, TrustCache, policies, logs)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dada-ios27-kernel-xcode
-          retention-days: 3
+          name: dada-ios27-phase2-boot
+          retention-days: 7
           path: |
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/kernel/kernel.macho
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/kernel/kernel.json
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/tree/build/sheng-source-storage/root-policies.bin
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/tree/build/native-legacy-display/build-report.json
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/runtime/data.dbr
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/runtime/data.dbr.json
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/runtime/trustcache.bin
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/runtime/trustcache.bin.json
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/userdata/userdata-root.json
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/logs/prelink.log
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/logs/kernel.log
+            device/configs/dada_ios27_defconfig
+
+      - name: Upload Phase 2 sparse SHNGROOT image (for 128 GiB dual-boot unixnu partition)
+        if: ${{ inputs.build_phase2_images == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dada-ios27-root-sparse
+          retention-days: 7
+          path: |
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/userdata/userdata-root-sparse.img
+            UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/userdata/userdata-root-sparse.img.sha256
             UniXNU/out/dada-ios27/ios-27.0.1-24A446-v57ap/dada_ios27/userdata/userdata-root.json
