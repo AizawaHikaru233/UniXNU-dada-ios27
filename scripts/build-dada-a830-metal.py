@@ -157,6 +157,112 @@ def fetch_commit(repo_dir: Path, url: str, commit: str):
     run(['git', '-C', repo_dir, 'checkout', '--detach', 'FETCH_HEAD'])
 
 
+def patch_ir3_spill_safety(mesa_src: Path, nm_dir: Path):
+    """Prevent ir3_spill OOM NULL-deref on large iOS 27 QuartzCore uber-shaders and retry in wave64."""
+    spill_c = mesa_src / 'src/freedreno/ir3/ir3_spill.c'
+    stxt = spill_c.read_text()
+
+    old_cnd = '''static void
+compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+{
+   for (unsigned i = 0; i < ctx->live->block_count; i++) {
+      ctx->blocks[i].next_use_start =
+         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+      ctx->blocks[i].next_use_end =
+         ralloc_array(ctx, unsigned, ctx->live->definitions_count);'''
+    new_cnd = '''static bool
+compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+{
+   for (unsigned i = 0; i < ctx->live->block_count; i++) {
+      ctx->blocks[i].next_use_start =
+         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+      ctx->blocks[i].next_use_end =
+         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+      if (!ctx->blocks[i].next_use_start || !ctx->blocks[i].next_use_end)
+         return false;'''
+    if old_cnd not in stxt:
+        raise SystemExit('Failed to match compute_next_distance in ir3_spill.c')
+    stxt = stxt.replace(old_cnd, new_cnd, 1)
+
+    old_tmp = '''   unsigned *tmp_next_use =
+      ralloc_array(ctx, unsigned, ctx->live->definitions_count);'''
+    new_tmp = '''   unsigned *tmp_next_use =
+      ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+   if (!tmp_next_use)
+      return false;'''
+    if old_tmp not in stxt:
+        raise SystemExit('Failed to match tmp_next_use in ir3_spill.c')
+    stxt = stxt.replace(old_tmp, new_tmp, 1)
+
+    old_end = '''   ralloc_free(tmp_next_use);
+}'''
+    new_end = '''   ralloc_free(tmp_next_use);
+   return true;
+}'''
+    if old_end not in stxt:
+        raise SystemExit('Failed to match end of compute_next_distance in ir3_spill.c')
+    stxt = stxt.replace(old_end, new_end, 1)
+
+    old_entry = '''bool
+ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
+          struct ir3_liveness **live,
+          const struct ir3_pressure *limit_pressure)
+{
+   void *mem_ctx = ralloc_parent(*live);'''
+    new_entry = '''bool
+ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
+          struct ir3_liveness **live,
+          const struct ir3_pressure *limit_pressure)
+{
+   if ((uint64_t)(*live)->block_count * (uint64_t)(*live)->definitions_count > 32000000ULL)
+      return false;
+
+   void *mem_ctx = ralloc_parent(*live);'''
+    if old_entry not in stxt:
+        raise SystemExit('Failed to match ir3_spill entry in ir3_spill.c')
+    stxt = stxt.replace(old_entry, new_entry, 1)
+
+    old_call = '   compute_next_distance(ctx, ir);'
+    new_call = '   if (!compute_next_distance(ctx, ir)) { ralloc_free(ctx); return false; }'
+    if old_call not in stxt:
+        raise SystemExit('Failed to match compute_next_distance call in ir3_spill.c')
+    stxt = stxt.replace(old_call, new_call, 1)
+    spill_c.write_text(stxt)
+
+    pipe_cpp = nm_dir / 'cpp/air-to-nir/src/ir3_pipeline.cpp'
+    ptxt = pipe_cpp.read_text()
+    old_var = '''    struct ir3_shader_variant *v =
+        ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+    if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {'''
+    new_var = '''    struct ir3_shader_variant *v =
+        ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+    if ((!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) && spill_retry_nir) {
+        struct ir3_shader_options single_opts = sh_opts;
+        single_opts.api_wavesize = IR3_SINGLE_ONLY;
+        single_opts.real_wavesize = IR3_SINGLE_ONLY;
+        struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, spill_retry_nir, &single_opts);
+        spill_retry_nir = nullptr;
+        if (s_fb) {
+            struct ir3_shader_variant *v_fb =
+                ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+            if (v_fb && v_fb->bin && v_fb->info.size > 0 && v_fb->info.sizedwords > 0) {
+                ir3_shader_destroy(shader);
+                shader = s_fb;
+                v = v_fb;
+                sh_opts = single_opts;
+            } else {
+                ir3_shader_destroy(s_fb);
+            }
+        }
+    }
+    if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {'''
+    if old_var not in ptxt:
+        raise SystemExit('Failed to match ir3_shader_get_variant in ir3_pipeline.cpp')
+    ptxt = ptxt.replace(old_var, new_var, 1)
+    pipe_cpp.write_text(ptxt)
+    print('Applied ir3_spill OOM guard (<=32M pairs + NULL check) and wave64 retry on RA/spill failure', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu', type=Path, required=True, help='UniXNU checkout root')
@@ -196,6 +302,7 @@ def main():
 
     fetch_commit(mesa_src, MESA_MIRROR, MESA_COMMIT)
     run(['git', '-C', mesa_src, 'apply', '--whitespace=nowarn', patches_repo / 'patches/Mesa.patch'])
+    patch_ir3_spill_safety(mesa_src, nm_dir)
 
     # 2. Cross-build 11 arm64e iOS 27 Mesa Freedreno/IR3 compiler archives
     venv = work / 'mesa-venv'

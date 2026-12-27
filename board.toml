@@ -111,7 +111,7 @@ size_mib = 224
 loader = "firmware"
 timeout = 0
 title = "dada iOS 27.0.1 (arm64e) dual-boot"
-dram_size = "0x80000000"
+dram_size = "0x180000000"
 panic_screen = true
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 text_fixups = [
@@ -130,9 +130,9 @@ text_fixups = [
 kernel_args = [
   "-v",
   "use_contiguous_hint=0",
-  "kt_fixed_zones=120",
+  "kt_fixed_zones=240",
   "window-auto=0",
-  "vm_compression_limit=163840",
+  "vm_compression_limit=327680",
   "debug=0x14e",
   "armcpu-diagnostics=1",
   "-no_slto_panic",
@@ -155,7 +155,7 @@ kernel_args = [
   "cs-lazy=1",
   "disable-watchdogd=1",
   "lite=1",
-  "jetsam-min-mb=256",
+  "jetsam-min-mb=2048",
   "pagani-gpu=1",
   "pagani-gpu-status=2",
   "pagani-gpu-trace=1",
@@ -166,7 +166,7 @@ kernel_args = [
 
 [payload.adt]
 chip_id = "208"
-owned_memory_size = "0x80000000"
+owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 unique_chip_id = "required"
