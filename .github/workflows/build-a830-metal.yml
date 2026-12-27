@@ -60,7 +60,8 @@ jobs:
           fi
           rustup component add rust-src --toolchain nightly
           echo "UNIXNU_RUST_TOOLCHAIN=nightly" >> "$GITHUB_ENV"
-          "$HOME/.cargo/bin/rustc" +nightly --version
+          rustc +nightly --version
+          which cargo rustc rustup
 
       - name: Fetch iOS 27.0.1 (24A446) base IPSW TrustCaches
         working-directory: UniXNU
