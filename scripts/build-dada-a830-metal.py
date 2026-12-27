@@ -235,6 +235,20 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
     stxt = stxt.replace(old_call, new_call, 1)
     spill_c.write_text(stxt)
 
+    ra_c = mesa_src / 'src/freedreno/ir3/ir3_ra.c'
+    rtxt = ra_c.read_text()
+    old_ra = '''      IR3_PASS(v->ir, ir3_spill, v, &live, &limit_pressure);
+      ir3_calc_pressure(v, live, &max_pressure);'''
+    new_ra = '''      if (!IR3_PASS(v->ir, ir3_spill, v, &live, &limit_pressure))
+         goto fail;
+      ir3_calc_pressure(v, live, &max_pressure);
+      if (max_pressure.full > limit_pressure.full ||
+          max_pressure.half > limit_pressure.half)
+         goto fail;'''
+    if old_ra not in rtxt:
+        raise SystemExit('Failed to match IR3_PASS(ir3_spill) in ir3_ra.c')
+    ra_c.write_text(rtxt.replace(old_ra, new_ra, 1))
+
     pipe_cpp = nm_dir / 'cpp/air-to-nir/src/ir3_pipeline.cpp'
     ptxt = pipe_cpp.read_text()
     old_var = '''    struct ir3_shader_variant *v =
