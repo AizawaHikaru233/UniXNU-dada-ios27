@@ -1834,11 +1834,32 @@ static bool hostBringUp (const char **why)
   }
   hostSlotsUpgrade (regionSlots, entries, wide, !ufsCoherenceWanted ());
   if (!hostStartQueue (why)) return false;
+  // Xiaomi 15 (dada, SM8750): prime the UIC path and exit Hibernate before the first UTP
+  // transfer request. Without at least one UIC command + DME_HIBERNATE_EXIT after taking over
+  // from firmware, the UTP doorbell sticks at 1, IS stays zero, and NOP OUT times out.
+  write32 (gHost.hc, 0x20, 0xffffffffU);
+  if (!NativeUfs::waitSet (gHost.hc, 0x30, 0x8, 100000)) { *why = "uic readiness"; return false; }
+  write32 (gHost.hc, 0x94, (0x1571U << 16)); write32 (gHost.hc, 0x98, 0); write32 (gHost.hc, 0x9c, 0);
+  write32 (gHost.hc, 0x90, 0x01);           // DME_GET PA_PWR_MODE
+  if (!NativeUfs::waitSet (gHost.hc, 0x20, 0x400, 200000)) { *why = "uic dme_get pwr"; return false; }
+  write32 (gHost.hc, 0x20, 0x400U);
+  write32 (gHost.hc, 0x94, (0x1560U << 16)); write32 (gHost.hc, 0x98, 0); write32 (gHost.hc, 0x9c, 0);
+  write32 (gHost.hc, 0x90, 0x01);           // DME_GET PA_ActiveTxDataLanes
+  if (!NativeUfs::waitSet (gHost.hc, 0x20, 0x400, 200000)) { *why = "uic dme_get lanes"; return false; }
+  write32 (gHost.hc, 0x20, 0x400U);
+  write32 (gHost.hc, 0x94, 0); write32 (gHost.hc, 0x98, 0); write32 (gHost.hc, 0x9c, 0);
+  write32 (gHost.hc, 0x90, 0x18);           // DME_HIBERNATE_EXIT
+  if (!NativeUfs::waitSet (gHost.hc, 0x20, 0x400, 200000)) { *why = "uic hibernate exit"; return false; }
+  write32 (gHost.hc, 0x20, 0xffffffffU);
   gRootDiagnostic.stage = "NOP OUT";
   // NOP OUT proves the transport before touching the SCSI layer.
   if (hostNop () != kIOReturnSuccess) {
     gHost.ready = false;
-    *why = "NOP OUT";
+    static char nopDetail[128];
+    snprintf (nopDetail, sizeof (nopDetail), "NOP OUT (is=%x db=%x hcs=%x gfsr=%x fsr=%x)",
+              read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x58), read32 (gHost.hc, 0x30),
+              gHost.smmu ? read32 (gHost.smmu, 0x48) : 0, gHost.cb ? read32 (gHost.cb, 0x58) : 0);
+    *why = nopDetail;
     return false;
   }
   uint32_t power = 0;
