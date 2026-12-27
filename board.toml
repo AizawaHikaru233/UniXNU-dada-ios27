@@ -34,6 +34,8 @@ include = [
   "RamBlock",
   "GopFramebuffer",
   "AppleKeyStoreState",
+  "AdrenoPM4",
+  "ArmSmmu4K",
 ]
 
 [kernel]
@@ -50,6 +52,7 @@ archives = [
   "component:RamBlock",
   "component:AppleKeyStoreState",
   "device:scripts/build-dada-legacy-display-27.py",
+  "device:scripts/build-dada-adreno830.py",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 
@@ -133,7 +136,6 @@ kernel_args = [
   "dpu-scanout=0",
   "fb-gpu=0",
   "log=1",
-  "dada-oops-log=1",
   "data-persist=2",
   "aks-data-identity=2",
   "aks-keybag=1",
@@ -142,6 +144,10 @@ kernel_args = [
   "disable-watchdogd=1",
   "lite=1",
   "jetsam-min-mb=256",
+  "pagani-gpu=1",
+  "pagani-gpu-status=2",
+  "pagani-gpu-trace=1",
+  "pagani-gpu-dcvs=0",
 ]
 
 [payload.adt]
