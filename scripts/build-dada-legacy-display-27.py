@@ -357,7 +357,6 @@ int32_t native_gpu_zap[8] = {};
 volatile uint32_t native_gpu_dcvs[15] = {};
 volatile uint32_t native_gpu_dcvs_windows[8] = {};
 volatile int native_staged_union_stage = 0, native_staged_union_status = 0;
-volatile int native_ls_store_status = 0, native_gestalt_cache_status = 0;
 volatile int native_appsync_lib_stage = 0, native_appsync_lib_status = 0;
 volatile int native_appsync_sb_stage = 0, native_appsync_sb_status = 0;
 volatile int32_t native_audio_stats[16] = {}, native_audio_service[10] = {};
@@ -366,7 +365,6 @@ volatile uint32_t native_wifi_stats[29] = {}, native_wifi_ep[16] = {}, native_wi
 volatile uint32_t native_touch_contacts = 0, native_touch_hid_reports = 0, native_touch_irq_stats[4] = {};
 volatile int native_touch_last_x = 0, native_touch_last_y = 0;
 volatile int32_t native_haptics_stats[10] = {};
-volatile uint32_t native_external_display_active = 0;
 volatile uint32_t sheng_system_sleeping = 0;
 bool sheng_sched_has_active_gpu_render(void) { return false; }
 bool fuxi_board_clock_monotonic_active(void) { return false; }
