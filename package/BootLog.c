@@ -129,6 +129,8 @@ static uint8_t *gHdr;
 static uint8_t *gChunk;
 static IOLock *gLogLock;
 static uint32_t gChunkBytes;
+static uint8_t gPanicHdrBuf[kLogBlock] __attribute__((aligned(4096)));
+static uint8_t gPanicChunkBuf[kLogChunkBlocks * kLogBlock] __attribute__((aligned(4096)));
 static volatile int gPanicked;
 
 static int gResetArmed;
@@ -493,10 +495,25 @@ void boot_log_flush_now(void) {
 void boot_log_panic_flush(void) {
     if (&boot_reset_watchdog_stop) boot_reset_watchdog_stop();
     if (__atomic_exchange_n(&gPanicked, 1, __ATOMIC_ACQ_REL)) return;
+    if (!gHdr) gHdr = gPanicHdrBuf;
+    if (!gChunk) {
+        gChunk = gPanicChunkBuf;
+        gChunkBytes = sizeof(gPanicChunkBuf);
+    }
+    if (!gOpen) {
+        (void)boot_log_try_open();
+    }
     if (gOpen && gHdr && gChunk && &native_ufs_log_panic && native_ufs_log_panic()) {
         int32_t msg_size = 0, msg_bufx = 0;
         const uint32_t msg_bytes = boot_log_write_msgbuf(&msg_size, &msg_bufx);
         struct fuxi_ufs_log_hdr *h = (struct fuxi_ufs_log_hdr *)gHdr;
+        if (memcmp(h->magic, "FXUFSLOG", 8) != 0) {
+            memset(gHdr, 0, kLogBlock);
+            memcpy(h->magic, "FXUFSLOG", 8);
+            h->version = kLogVersion;
+            h->first_lba = gFirstLba;
+            h->window_blocks = gWindowBlocks;
+        }
         h->rounds = boot_log_rounds + 1u;
         h->msg_bytes = msg_bytes;
         h->msg_size = (uint32_t)msg_size;

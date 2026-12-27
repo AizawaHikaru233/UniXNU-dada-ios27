@@ -61,17 +61,21 @@ def main():
             view = memoryview(batch)
             for at in range(0, len(view), args.block):
                 block = view[at:at + args.block]
-                if run and block == fill * (args.block // 4):
-                    run += 1
-                    continue
-                flush_raw()
-                if run:
-                    flush_fill(run, fill)
-                    run = 0
                 if block == zero:
-                    run, fill = 1, bytes(4)
+                    flush_raw()
+                    if run and fill == bytes(4):
+                        run += 1
+                    else:
+                        if run:
+                            flush_fill(run, fill)
+                        run, fill = 1, bytes(4)
                 else:
+                    if run:
+                        flush_fill(run, fill)
+                        run = 0
                     raw += block
+                    if len(raw) >= chunk_blocks * args.block:
+                        flush_raw()
         flush_raw()
         if run:
             flush_fill(run, fill)
