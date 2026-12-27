@@ -114,6 +114,19 @@ title = "dada iOS 27.0.1 (arm64e) dual-boot"
 dram_size = "0x80000000"
 panic_screen = true
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+text_fixups = [
+  # V57AP (iPhone 17) QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]
+  "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
+  # V57AP (iPhone 17) UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]
+  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
+  # V57AP (iPhone 17) UIKitCore -[UIDictationController init]
+  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
+  # V57AP (iPhone 17) UIKitCore -[UIDictationController postNotificationName:userInfo:]
+  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
+  # V57AP (24A446) WeatherUI -[MetalDeviceInfo supportXR10ForDevice:] & -[MetalDeviceInfo supportXR10]
+  "dyld_shared_cache_arm64e.28,39663e8,20008052,00008052",
+  "dyld_shared_cache_arm64e.28,39663f0,20008052,00008052",
+]
 kernel_args = [
   "-v",
   "use_contiguous_hint=0",
@@ -147,6 +160,8 @@ kernel_args = [
   "pagani-gpu-status=2",
   "pagani-gpu-trace=1",
   "pagani-gpu-dcvs=0",
+  "gpu-addon=1",
+  "sheng-gpu-metal-opens=0",
 ]
 
 [payload.adt]

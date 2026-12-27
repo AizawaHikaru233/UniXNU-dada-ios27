@@ -1,0 +1,117 @@
+name: Build NativeMetal Adreno 830 (iOS 27 4 KiB) gpu.addon & owner-trust
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build-metal:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Check out device repo (UniXNU-dada-ios27)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out UniXNU (with submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          submodules: recursive
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Check out NativeMetal-Adreno830 overlay
+        uses: actions/checkout@v4
+        with:
+          repository: chashaochang/NativeMetal-Adreno830
+          path: NativeMetal-Adreno830
+          persist-credentials: false
+
+      - name: Select newest Xcode 26
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
+          fi
+          echo "Using Xcode: $XCODE_APP"
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_APP/Contents/Developer" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_APP/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install host tools (ninja, bison, llvm, rust nightly + rust-src)
+        run: |
+          brew install ninja bison llvm
+          brew install llvm@17 || true
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup toolchain install nightly --profile minimal
+          fi
+          rustup component add rust-src --toolchain nightly
+          echo "UNIXNU_RUST_TOOLCHAIN=nightly" >> "$GITHUB_ENV"
+          "$HOME/.cargo/bin/rustc" +nightly --version
+
+      - name: Fetch iOS 27.0.1 (24A446) base IPSW TrustCaches
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cat > ../device/local.toml <<TOML
+          [[source]]
+          name = "sm8750"
+          kind = "soc"
+          local = "${{ github.workspace }}/device/soc/sm8750"
+          TOML
+          ./unixnu defconfig dada_ios27_defconfig -D ../device
+          ./unixnu ipsw fetch -D ../device
+          mkdir -p out/a830-metal
+          python3 - out/a830-metal/trustcache.bin <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          from unixnu.cli import parser as cli_parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          cli = cli_parser().parse_args(['build', 'kernel', '-D', '../device'])
+          ctx = Context(cli)
+          src = Ipsw(ctx)
+          tc1 = src.extract('StaticTrustCache')
+          tc2 = src.extract('Cryptex1,SystemTrustCache')
+          subprocess.run([sys.executable, 'scripts/bundle-ipsw-trust.py', sys.argv[1], str(tc1), str(tc2)], check=True)
+          PY
+          ls -lh out/a830-metal/trustcache.bin*
+
+      - name: Build NativeAdrenoMetal.bundle (A830 0x44050001, arm64e iOS 27, 4 KiB) + gpu.addon + owner-trust
+        run: |
+          python3 device/scripts/build-dada-a830-metal.py \
+            --unixnu UniXNU \
+            --a830-patches NativeMetal-Adreno830 \
+            --trustcache UniXNU/out/a830-metal/trustcache.bin \
+            --work work-a830-metal \
+            --out out-a830-metal \
+            -j "$(sysctl -n hw.ncpu)"
+          cat out-a830-metal/bundle-receipt.json
+          ls -lh out-a830-metal/
+
+      - name: Upload A830 Metal gpu.addon & owner-trust bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dada-ios27-a830-metal
+          retention-days: 7
+          path: |
+            out-a830-metal/gpu.addon
+            out-a830-metal/owner-trust.bundle
+            out-a830-metal/bundle-receipt.json
+            out-a830-metal/NativeAdrenoMetal.bundle
