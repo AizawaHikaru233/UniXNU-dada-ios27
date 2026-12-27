@@ -241,31 +241,36 @@ def main():
     run(['ninja', f'-j{args.jobs}', '-C', mesa_build, *MESA_LIBS], env=mesa_env)
     mesa_archives = [mesa_build / rel for rel in MESA_LIBS]
 
-    # 3. Build Rust native-metal-v2-ffi for arm64e-apple-ios + PAC callback renames
+    # 3. Build Rust native-metal-v2-ffi with native arm64e hardware PAC (matching build_a830_ios_bundle.sh)
     cargo_target = work / 'cargo-target'
-    cargo_env = dict(os.environ, RUSTC_BOOTSTRAP='1', SDKROOT=sdk, IPHONEOS_DEPLOYMENT_TARGET='27.0')
+    target_spec = patches_repo / 'tools/arm64e-apple-ios-pauth.json'
+    cargo_env = dict(
+        os.environ,
+        RUSTC_BOOTSTRAP='1',
+        SDKROOT=sdk,
+        IPHONEOS_DEPLOYMENT_TARGET='27.0',
+        CC_arm64e_apple_ios_pauth=clang,
+        CFLAGS_arm64e_apple_ios_pauth=f'-target {TRIPLE} -isysroot {sdk}',
+        AR_arm64e_apple_ios_pauth=ar,
+        RUSTFLAGS='-Zpointer-authentication=+calls,+return-addresses,+auth-traps,+intrinsics',
+    )
     rust_tc = os.environ.get('UNIXNU_RUST_TOOLCHAIN', '').strip()
     tc_args = [f'+{rust_tc}'] if rust_tc else []
     run([
         cargo, *tc_args, 'build', '--release', f'-j{args.jobs}',
-        '-Z', 'build-std=std,panic_unwind',
-        '--target', RUST_TRIPLE,
+        '-Z', 'json-target-spec', '-Z', 'build-std=std,panic_unwind',
+        '--target', target_spec,
         '--manifest-path', nm_dir / 'Cargo.toml',
         '-p', 'native-metal-v2-ffi',
         '--target-dir', cargo_target,
     ], env=cargo_env)
-    rust_lib = cargo_target / RUST_TRIPLE / 'release/libnative_metal_v2_ffi.a'
-    rust_lib_pac = work / 'libnative_metal_v2_ffi_pac.a'
-    run([llvm_objcopy, *[f'--redefine-sym={a}={b}' for a, b in PAC_RENAMES.items()], rust_lib, rust_lib_pac])
+    rust_lib = cargo_target / 'arm64e-apple-ios-pauth/release/libnative_metal_v2_ffi.a'
 
-    # 4. Compile RustPacBoundary.c, cpp/pm4-a740 (A8XX), cpp/air-to-nir, objc/NativeAdrenoMetalV2.mm (A830 0x44050001)
+    # 4. Compile cpp/pm4-a740 (A8XX), cpp/air-to-nir, objc/NativeAdrenoMetalV2.mm (A830 0x44050001)
     obj_dir = work / 'objs'
     shutil.rmtree(obj_dir, ignore_errors=True)
     obj_dir.mkdir(parents=True)
     base_flags = ['-target', TRIPLE, '-isysroot', sdk, '-O2', '-DNDEBUG']
-
-    pac_obj = obj_dir / 'RustPacBoundary.o'
-    run([clang, *base_flags, '-std=c11', '-c', nm_dir / 'objc/NativeAdrenoMetalV2/RustPacBoundary.c', '-o', pac_obj])
 
     pm4_dir = nm_dir / 'cpp/pm4-a740'
     air_dir = nm_dir / 'cpp/air-to-nir'
@@ -325,24 +330,22 @@ def main():
         '-x', 'objective-c++', '-c', objc_dir / 'NativeAdrenoMetalV2.mm', '-o', objc_obj,
     ])
 
-    # 5. Link arm64e MH_BUNDLE, rewrite Rust PAC indirect branches, strip, sign (4 KiB pages)
+    # 5. Link arm64e MH_BUNDLE (native PAC end-to-end), strip, sign (4 KiB pages)
     bundle = out / 'NativeAdrenoMetal.bundle'
     shutil.rmtree(bundle, ignore_errors=True)
     bundle.mkdir(parents=True)
     exe = bundle / 'NativeAdrenoMetal'
-    link_map = work / 'NativeAdrenoMetal.map'
 
     run([
         clangxx, *base_flags, '-bundle',
-        objc_obj, pac_obj, *pm4_objs, *air_objs, rust_lib_pac, *mesa_archives,
-        '-Wl,-dead_strip', f'-Wl,-map,{link_map}',
-        '-lz', '-lc++', '-lobjc',
+        objc_obj, *pm4_objs, *air_objs, rust_lib, *mesa_archives,
+        '-Wl,-dead_strip',
+        '-lz', '-lobjc',
         '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface',
         '-framework', 'IOKit', '-framework', 'CoreFoundation',
         '-o', exe,
     ])
 
-    run([sys.executable, unixnu / 'scripts/rust-pac-rewrite.py', exe, link_map, rust_lib_pac.name])
     run([strip, '-x', exe])
 
     deps = capture([otool, '-L', exe])
