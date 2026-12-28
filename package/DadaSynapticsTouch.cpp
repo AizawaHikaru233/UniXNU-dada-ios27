@@ -105,7 +105,7 @@ uint32_t rpmhAddress(const char *name) {
     const uint8_t *dbData = reinterpret_cast<const uint8_t *>(db) + sizeof(CmdDbHeader);
     for (unsigned s = 0; s < 8; ++s) {
         const CmdDbSlave &sl = db->slave[s];
-        if (sl.id == 0 || sl.headerOffset >= kCmdDbSize - 0x1000 || sl.count > 512) continue;
+        if (sl.id == 0 || static_cast<uint32_t>(sl.headerOffset) >= kCmdDbSize - 0x1000 || sl.count > 512) continue;
         const auto *entries = reinterpret_cast<const CmdDbEntry *>(dbData + sl.headerOffset);
         for (unsigned i = 0; i < sl.count; ++i) {
             if (memcmp(entries[i].id, id, sizeof(id)) == 0) return entries[i].address;
@@ -365,7 +365,7 @@ void bitbangBytes(const uint8_t *tx, uint8_t *rx, uint32_t len) {
             gpioSet(kPinClk, true);
             (void)gpioGet(kPinClk);
             bitbangWait();
-            in = (uint8_t)((in << 1) | (gpioGet(kPinMiso) ? 1u : 0u));
+            in = static_cast<uint8_t>((static_cast<unsigned>(in) << 1) | (gpioGet(kPinMiso) ? 1u : 0u));
             gpioSet(kPinClk, false);
         }
         if (rx) rx[i] = in;
@@ -522,7 +522,8 @@ bool tcmProbe() {
         char part[17];
         memcpy(part, gMsg + 2, 16);
         part[16] = 0;
-        uint32_t build = gMsg[18] | (gMsg[19] << 8) | (gMsg[20] << 16) | ((uint32_t)gMsg[21] << 24);
+        uint32_t build = static_cast<uint32_t>(gMsg[18]) | (static_cast<uint32_t>(gMsg[19]) << 8) |
+                         (static_cast<uint32_t>(gMsg[20]) << 16) | (static_cast<uint32_t>(gMsg[21]) << 24);
         printf("[dada-touch] identify: ver=%u mode=%#x part=\"%s\" build=%u\n", gMsg[0], gMsg[1], part, build);
     }
     if (gMsg[1] != kModeApplication) {

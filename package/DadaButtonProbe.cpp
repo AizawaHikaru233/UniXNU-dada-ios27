@@ -96,7 +96,7 @@ void buttonsIrq(void *) {
     for (uint32_t word = 0; word * 32 < gApids; ++word) {
         uint32_t pending = gIntr.va[word];
         while (pending) {
-            const int apid = (int)(word * 32 + __builtin_ctz(pending));
+            const int apid = static_cast<int>(word * 32u + static_cast<uint32_t>(__builtin_ctz(pending)));
             pending &= pending - 1;
             if (apid != gPon && apid != gGpio) {
                 *apidReg(apid, kIrqClear) = 0xff;
@@ -255,7 +255,7 @@ void buttonsThread(void *, wait_result_t) {
             }
         }
         if (missed) {
-            gMissed += __builtin_popcount(missed);
+            gMissed += static_cast<uint32_t>(__builtin_popcount(missed));
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {
                 sink(gSinkContext, last | missed);
