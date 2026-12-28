@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9015,6 +9015,126 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -9015,6 +9015,135 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -61,12 +61,21 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static void
 +native_staged_apps_union(proc_t p, user_addr_t scratch)
 +{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	/* Expose gpu.addon lib/ and bin/ (apple-auth-compat: libunixnu_ios_auth_compat.dylib & unixnu-anisetted). */
++	if (vnode_lookup("/private/var/ngpu/lib", 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++		(void)native_cryptex_os_bind(p, scratch, "/private/var/ngpu/lib", "/usr/lib", MNT_UNION);
++	}
++	if (vnode_lookup("/private/var/ngpu/bin", 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++		(void)native_cryptex_os_bind(p, scratch, "/private/var/ngpu/bin", "/usr/libexec", MNT_UNION);
++	}
 +	uint32_t enabled = 0;
 +	if (!PE_parse_boot_argn("staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
 +		return;
 +	}
-+	vfs_context_t ctx = vfs_context_current();
-+	vnode_t vp = NULLVP;
 +	int error = vnode_lookup("/private/var/staged_system_apps", 0, &vp, ctx);
 +	if (error) {
 +		native_staged_union_stage = -1;
@@ -128,7 +137,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -9076,6 +9197,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -9076,6 +9207,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (!error) native_owner_data_stage = 4;
  	if (!error) native_gpu_addon_prepare(p, scratch);
  	if (!error) native_staged_apps_prepare(p, scratch, data_mount);

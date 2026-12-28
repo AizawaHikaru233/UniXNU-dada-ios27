@@ -520,6 +520,15 @@ static errno_t wifiIfIoctl(ifnet_t ifp, unsigned long cmd, void *data) {
         return 0;
     }
 
+    if (cmd == SIOCGIFDEVMTU) {
+        auto *ifr = static_cast<struct ifreq *>(data);
+        if (!ifr) return EINVAL;
+        ifr->ifr_devmtu.ifdm_current = 1500;
+        ifr->ifr_devmtu.ifdm_min = 68;
+        ifr->ifr_devmtu.ifdm_max = 1500;
+        return 0;
+    }
+
     const uint32_t on = ++gNet.otherIoctlCount;
     if (on <= 12u) {
         netDiagLog("other ioctl #%u cmd=0x%lx", on, cmd);

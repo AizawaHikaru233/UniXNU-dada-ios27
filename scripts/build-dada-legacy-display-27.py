@@ -487,8 +487,6 @@ dada_stubs = '''
 // Strong no-op stubs for SM8550/optional board probes not yet ported to Xiaomi 15 (dada, SM8750).
 extern "C" {
 volatile uint32_t sheng_power_mode = 0;
-void sheng_thermal_probe(void) {}
-void sheng_thermal_level_probe(void) {}
 void pagani_gpu_start(void);
 void sheng_gpu_power_probe(void) { pagani_gpu_start(); }
 void fuxi_gpu_display_power(bool) {}
@@ -634,6 +632,7 @@ _strong_in_support = {
     'qcom_dpu9_fuxi_backend_probe', 'native_dpu9_stats', 'native_dpu9_ubwc_diag',
     'native_dpu_ubwc_companion_matches',
     'qcom_dsi_backlight_display_power', 'native_backlight_stats',
+    'sheng_thermal_row', 'sheng_thermal_pressure_level', 'native_charger_stats',
 }
 _seen_weak = set(_strong_in_support)
 _weak_lines = [
@@ -757,6 +756,8 @@ dpu_survey_source = pkg / 'DadaDpuSurvey.cpp'
 compile_cpp(dpu_survey_source, OUT / 'DadaDpuSurvey.o')
 dpu12_source = pkg / 'DadaDpu12Backend.cpp'
 compile_cpp(dpu12_source, OUT / 'DadaDpu12Backend.o', extra=['-I', str(ROOT / 'drivers/GopFramebuffer')])
+batt_source = pkg / 'DadaBatteryThermal.cpp'
+compile_cpp(batt_source, OUT / 'DadaBatteryThermal.o')
 
 wifi_dir = DEVICE / 'drivers/DadaWifi'
 wifi_inc = ['-I', str(wifi_dir), '-Wno-error', '-Wno-unused-function', '-Wno-unused-variable',
@@ -775,7 +776,7 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'LegacyWeakDefaults.o',
-     OUT / 'DadaCpuFreq.o', OUT / 'DadaDpuSurvey.o', OUT / 'DadaDpu12Backend.o', *wifi_objs,
+     OUT / 'DadaCpuFreq.o', OUT / 'DadaDpuSurvey.o', OUT / 'DadaDpu12Backend.o', OUT / 'DadaBatteryThermal.o', *wifi_objs,
      gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      netstack_late])
