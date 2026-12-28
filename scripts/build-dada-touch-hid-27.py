@@ -235,7 +235,8 @@ def main():
 
     macos_sdk = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
     ios_sdk = Path(run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip())
-    llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+    which_objcopy = shutil.which('llvm-objcopy')
+    llvm = Path(which_objcopy).parent if which_objcopy else Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 
     # 1. Stage public IOHIDFamily headers + TargetConditionals + IOHIDEventTypes.h
     include = OUT / 'headers/include'
