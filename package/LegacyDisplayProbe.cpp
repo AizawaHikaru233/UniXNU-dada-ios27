@@ -46,6 +46,7 @@ extern "C" void sheng_gpu_power_probe(void);
 extern "C" void sheng_board_clock_probe(void) __attribute__((weak_import));
 extern "C" void sheng_video_probe(void) __attribute__((weak_import));
 extern "C" void qcom_dpu9_fuxi_backend_probe(void) __attribute__((weak_import));
+extern "C" void dada_dpu_survey_probe(void);
 extern "C" void qcom_dsi_backlight_display_power(bool on) __attribute__((weak_import));
 extern "C" void qcom_pmic_flash_set_display_power(bool on) __attribute__((weak_import));
 extern "C" void unixnu_fairplay_pager_init(void) __attribute__((weak_import));
@@ -54,6 +55,9 @@ extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void fuxi_wifi_display_power(bool on);
 extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
+extern "C" void dada_usb_probe(void);
+extern "C" void dada_wifi_probe(void);
+extern "C" size_t dada_usb_snap_line(char *out, size_t cap);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
 extern "C" int32_t native_gpu_zap[8];
 extern "C" volatile int native_gpu_addon_stage, native_gpu_addon_status;
@@ -99,6 +103,8 @@ extern "C" volatile int32_t native_backlight_stats[16] __attribute__((weak_impor
 extern "C" uint32_t fuxi_mm_rail_active_mask(void) __attribute__((weak_import));
 extern "C" uint32_t fuxi_mm_rail_clients_mask(void) __attribute__((weak_import));
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
+extern "C" volatile uint32_t native_legacy_swapstat[16];
+extern "C" volatile uint64_t native_legacy_swap_timeouts;
 extern "C" void native_legacy_direct_snapshot(void);
 extern "C" volatile uint32_t native_data_persist_state, native_data_persist_header, native_data_write_back;
 extern "C" volatile uint64_t native_data_persist_pages, native_data_persist_writes, native_data_persist_syncs,
@@ -474,6 +480,8 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
     native_legacy_swap_validation_checkpoint(accepted, reason, request, surface);
 }
 
+extern "C" volatile uint32_t native_adreno_io_coherent __attribute__((weak_import));
+volatile uint64_t native_legacy_flush_last_ticks = 0;
 volatile uint64_t native_legacy_copy_n, native_legacy_copy_last, native_legacy_copy_max, native_legacy_copy_sum, native_legacy_copy_bytes_last, native_legacy_copy_bytes_sum;
 
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
@@ -486,7 +494,11 @@ void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
     if (native_legacy_copy_n <= 32) {
         uint64_t frequency;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-        printf("fuxi-fb: copy %u: %llu bytes in %llu us\n", (unsigned)native_legacy_copy_n, bytes, frequency ? ticks * 1000000 / frequency : 0);
+        const uint64_t copyUs = frequency ? ticks * 1000000 / frequency : 0;
+        const uint64_t flushUs = frequency ? native_legacy_flush_last_ticks * 1000000 / frequency : 0;
+        const uint32_t coh = (&native_adreno_io_coherent) ? __atomic_load_n(&native_adreno_io_coherent, __ATOMIC_ACQUIRE) : 0u;
+        printf("fuxi-fb: copy %u: %llu bytes in %llu us (flush=%llu us coh=%u)\n",
+               (unsigned)native_legacy_copy_n, bytes, copyUs, flushUs, coh);
     }
 }
 
@@ -785,6 +797,24 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                &native_backlight_stats ? (int)native_backlight_stats[14] : 0,
                &native_backlight_stats ? (unsigned)native_backlight_stats[15] : 0u);
         {
+            uint64_t frq = 0;
+            __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+            const uint64_t cn = native_legacy_copy_n;
+            const uint64_t clast = frq ? (native_legacy_copy_last * 1000000ull / frq) : 0ull;
+            const uint64_t cavg = (frq && cn) ? ((native_legacy_copy_sum / cn) * 1000000ull / frq) : 0ull;
+            const uint64_t flast = frq ? (native_legacy_flush_last_ticks * 1000000ull / frq) : 0ull;
+            printf("[dada-disp t=%us] vsync=%uHz(arm=%llu sent=%llu) swap(acc=%u rej=%u to=%llu xfer=%u ret=%u) copy(n=%llu last=%lluus avg=%lluus flush=%lluus) fmt=(%u,%u,%u) stat=(%u,%u,%u,%u)\n",
+                   sec, vsyncHz,
+                   (unsigned long long)vsyncEvents[0], (unsigned long long)vsyncEvents[1],
+                   native_legacy_swap_accepted_count, native_legacy_swap_rejected_count,
+                   (unsigned long long)native_legacy_swap_timeouts,
+                   native_legacy_transfer_calls, native_legacy_retirement_calls,
+                   (unsigned long long)cn, (unsigned long long)clast, (unsigned long long)cavg, (unsigned long long)flast,
+                   native_legacy_formats[0], native_legacy_formats[1], native_legacy_formats[2],
+                   native_legacy_swapstat[0], native_legacy_swapstat[7],
+                   native_legacy_swapstat[8], native_legacy_swapstat[11]);
+        }
+        {
             char gbuf[224];
             snprintf(gbuf, sizeof gbuf,
                      "[fuxi-snap-gpu t=%us] dcvs L%u chg=%u err=%u busy=%u%% tb=%u wb=%u max=%uus@%uM | latch late=%u max=%uus avg=%uus fb=%u | e1 q=%llu fb=%llu cont=%llu/%lluus irq=%llu to=%llu | gq=%llu/%llu/%llu",
@@ -836,6 +866,12 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                            &native_cpufreq_gov ? native_cpufreq_gov[5] : 0u,
                            &native_cpufreq_gov ? native_cpufreq_gov[7] : 0u,
                            &native_cpufreq_gov ? native_cpufreq_gov[8] : 0u);
+                }
+            }
+            {
+                char ubuf[320];
+                if (dada_usb_snap_line(ubuf, sizeof ubuf) > 0) {
+                    printf("[dada-usb t=%us] %s\n", sec, ubuf);
                 }
             }
             if (&sheng_thermal_row) {
@@ -1287,6 +1323,7 @@ void native_legacy_display_late_probe(void) {
                         sheng_thermal_probe();
                         sheng_thermal_level_probe();
                         sheng_cpufreq_probe();
+                        dada_dpu_survey_probe();
                         // Bring up Adreno 740 and publish AGXAccelerator BEFORE launchd/backboardd starts
                         // so CARenderServer discovers Metal on its very first IOServiceMatching("IOAcceleratorES").
                         sheng_gpu_power_probe();
@@ -1296,9 +1333,11 @@ void native_legacy_display_late_probe(void) {
                         if (&sheng_video_probe) sheng_video_probe();
                         // Mark any asynchronously-published UFS block storage windows as Internal before userspace starts.
                         native_source_storage_mark_internal();
-                        // Bring up Xiaomi 13 ST FTM5 touch controller and V57AP IOHIDDevice digitizer before backboardd starts.
+                        // Bring up Xiaomi 15 Synaptics S3910P touch, V57AP IOHIDDevice digitizer, and SM8750 DWC3 USB Device Mode.
                         native_touch_probe();
                         native_hid_input_probe();
+                        dada_usb_probe();
+                        dada_wifi_probe();
                         return;
                     }
                 }

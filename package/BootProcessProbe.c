@@ -108,6 +108,8 @@ struct fuxi_watch_row {
 	char fx[64];
 	int64_t main_trap;
 	uint64_t main_opt;
+	uint64_t main_msg_addr;
+	unsigned main_msgh_id;
 	unsigned main_dest_port;
 	unsigned main_rcv_port;
 	int main_peer_pid;
@@ -276,6 +278,42 @@ fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
 	proc_rele(p);
 }
 
+static void
+fuxi_print_xpc_msg(const char *name, int pid, uint64_t msg_addr, unsigned msgh_id)
+{
+	proc_t p = proc_find(pid);
+	if (!p) {
+		return;
+	}
+	task_t task = proc_task(p);
+	vm_map_t map = task ? get_task_map_reference(task) : NULL;
+	if (map) {
+		uint8_t buf[256];
+		memset(buf, 0, sizeof(buf));
+		if (vm_map_read_user(map, (vm_map_address_t)msg_addr, buf, sizeof(buf)) == KERN_SUCCESS) {
+			char ascii[180];
+			unsigned out = 0;
+			int sep = 0;
+			for (unsigned off = 24; off < sizeof(buf) && out + 2 < sizeof(ascii); ++off) {
+				uint8_t c = buf[off];
+				if (c >= 0x20 && c <= 0x7e) {
+					if (sep && out > 0) {
+						ascii[out++] = '|';
+					}
+					sep = 0;
+					ascii[out++] = (char)c;
+				} else if (out > 0) {
+					sep = 1;
+				}
+			}
+			ascii[out] = '\0';
+			printf("[fuxi-ui]   %s[%d] xpc id=0x%x msg=\"%s\"\n", name, pid, msgh_id, ascii);
+		}
+		vm_map_deallocate(map);
+	}
+	proc_rele(p);
+}
+
 static int
 scan_proc(proc_t p, void *arg)
 {
@@ -340,17 +378,19 @@ scan_proc(proc_t p, void *arg)
 		const uint64_t wait_ev = (uint64_t)thread->wait_event;
 		const uint64_t cont = (uint64_t)thread->continuation;
 		const uint64_t now_cpu = recount_thread_time_mach(thread);
-		uint64_t pc = 0, lr = 0, fp = 0, opt = 0;
+		uint64_t pc = 0, lr = 0, fp = 0, opt = 0, msg_addr = 0;
 		int64_t trap = 0;
-		unsigned dest_port = 0, rcv_port = 0;
+		unsigned dest_port = 0, rcv_port = 0, msgh_id = 0;
 		arm_saved_state_t *upcb = thread->machine.upcb;
 		if (upcb && is_saved_state64(upcb)) {
 			pc = FUXI_STRIP_PC((uint64_t)get_saved_state_pc(upcb));
 			lr = FUXI_STRIP_PC((uint64_t)get_saved_state_lr(upcb));
 			fp = (uint64_t)get_saved_state_fp(upcb);
 			trap = (int64_t)get_saved_state_reg(upcb, 16);
+			msg_addr = (uint64_t)get_saved_state_reg(upcb, 0);
 			opt = (uint64_t)get_saved_state_reg(upcb, 1);
 			dest_port = (unsigned)get_saved_state_reg(upcb, 3);
+			msgh_id = (unsigned)(get_saved_state_reg(upcb, 4) >> 32);
 			rcv_port = (unsigned)(get_saved_state_reg(upcb, 5) >> 32);
 		}
 		ml_set_interrupts_enabled(irq);
@@ -400,6 +440,8 @@ scan_proc(proc_t p, void *arg)
 				wr->main_fp = fp;
 				wr->main_trap = trap;
 				wr->main_opt = opt;
+				wr->main_msg_addr = msg_addr;
+				wr->main_msgh_id = msgh_id;
 				wr->main_dest_port = dest_port;
 				wr->main_rcv_port = rcv_port;
 			} else {
@@ -541,6 +583,9 @@ fuxi_stall_diag_tick(unsigned sec)
 		}
 		if (w->main_fp && w->main_trap == -47) {
 			fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->main_fp);
+			if (w->main_dest_port && w->main_msg_addr) {
+				fuxi_print_xpc_msg(kWatchedProcs[i], w->pid, w->main_msg_addr, w->main_msgh_id);
+			}
 		}
 		if (gSnap.gen > 1 && w->has_hot) {
 			const uint64_t hot_ms = mach_to_ms(w->hot_delta_mach);

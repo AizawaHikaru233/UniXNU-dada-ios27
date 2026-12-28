@@ -440,7 +440,7 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t smr
   };
   if (c[0] != static_cast<uint32_t> (pa) || c[1] != (32U | (1U << 23))) {undo (0xdead0003U); return;}   // the bank ignores our writes
   if (!dpuTlbFlush (cb)) {undo (0xdead0004U); return;}
-  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE; a fault terminates instead of stalling the display
+  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6) | (1U << 8)); // SCTLR: M, CFRE, CFIE, HUPCF (terminate & continue on fault)
   __asm__ volatile ("dsb sy; isb" ::: "memory");
   // No check translation here (i563: IDR0 bit 26 ATOSNS, the SMMU has no ATOS), so watch the display's own fetches for 50 ms (6 frames
   // at 120 Hz) and turn translation off again at the first fault.
@@ -1788,7 +1788,8 @@ static bool hostBringUp (const char **why)
       const uint32_t mask = (smr >> 16) & 0x7fff;
       for (unsigned k = 0; k < 2; ++k) {
         volatile uint32_t *r = &native_ufs_dpu_smmu[4 + 9 * k];
-        if (r[0] != 0xffffffffU || ((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)) continue;
+        // SM8750 (dada) DPU streams are 0x0800 / 0x0802 (vs SM8550 0x1c00 / 0x1c02).
+        if (r[0] != 0xffffffffU || ((smr ^ (0x0800U + 2 * k)) & 0x7fff & ~mask)) continue;
         const uint32_t s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;
         r[0] = i | (bank << 16); r[1] = smr; r[2] = s2cr;
         if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= 0x100000) {

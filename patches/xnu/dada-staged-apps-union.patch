@@ -1,0 +1,138 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9015,6 +9015,126 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+ 	vnode_put(vp);
+ }
+ 
++volatile int native_staged_union_stage = 0;
++volatile int native_staged_union_status = -1;
++static int
++native_ls_drop_in_dir(proc_t p, user_addr_t scratch, const char *caches, vfs_context_t ctx)
++{
++	static const char prefix[] = "com.apple.LaunchServices-";
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(caches, 0, &vp, ctx) != 0) {
++		return 0;
++	}
++	char names[8][64];
++	unsigned found = 0;
++	char *buffer = kalloc_data(4096, Z_WAITOK);
++	uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	int eof = 0;
++	while (uio && !eof && found < 8) {
++		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++		uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
++		int entries = 0;
++		if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
++			break;
++		}
++		const size_t used = 4096 - (size_t)uio_resid(uio);
++		if (!used) {
++			break;
++		}
++		for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && found < 8;) {
++			const struct dirent *entry = (const struct dirent *)(buffer + at);
++			if (!entry->d_reclen) {
++				break;
++			}
++			if (entry->d_namlen < sizeof(names[0]) && !strncmp(entry->d_name, prefix, sizeof(prefix) - 1)) {
++				memcpy(names[found], entry->d_name, entry->d_namlen);
++				names[found++][entry->d_namlen] = 0;
++			}
++			at += entry->d_reclen;
++		}
++	}
++	if (uio) uio_free(uio);
++	if (buffer) kfree_data(buffer, 4096);
++	vnode_put(vp);
++	int removed = 0;
++	char path[256];
++	for (unsigned i = 0; i < found; ++i) {
++		snprintf(path, sizeof(path), "%s/%s", caches, names[i]);
++		struct unlink_args ureq = {.path = scratch + 0xc00};
++		int32_t ures = 0;
++		if (!copyout(path, ureq.path, strlen(path) + 1) && !unlink(p, &ureq, &ures)) {
++			removed++;
++		}
++	}
++	return removed;
++}
++static void
++native_staged_apps_union(proc_t p, user_addr_t scratch)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup("/private/var/staged_system_apps", 0, &vp, ctx);
++	if (error) {
++		native_staged_union_stage = -1;
++		native_staged_union_status = error;
++		return;
++	}
++	vnode_put(vp);
++	native_staged_union_stage = 1;
++	error = native_cryptex_os_bind(p, scratch, "/private/var/staged_system_apps", "/Applications", MNT_UNION);
++	native_staged_union_status = error;
++	if (error) {
++		return;
++	}
++	native_staged_union_stage = 5;
++	/* Scan InternalDaemon containers to drop any stale LaunchServices DB once (no hardcoded UUID). */
++	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-staged-2";
++	if (!vnode_lookup(marker, 0, &vp, ctx)) {
++		vnode_put(vp);
++		return;
++	}
++	int total_removed = 0;
++	static const char base[] = "/private/var/mobile/Containers/Data/InternalDaemon";
++	if (vnode_lookup(base, 0, &vp, ctx) == 0) {
++		char *buffer = kalloc_data(4096, Z_WAITOK);
++		uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++		int eof = 0;
++		char caches[256];
++		while (uio && !eof) {
++			uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++			uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
++			int entries = 0;
++			if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
++				break;
++			}
++			const size_t used = 4096 - (size_t)uio_resid(uio);
++			if (!used) {
++				break;
++			}
++			for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++				const struct dirent *entry = (const struct dirent *)(buffer + at);
++				if (!entry->d_reclen) {
++					break;
++				}
++				if (entry->d_namlen >= 32 && entry->d_namlen < 64 && entry->d_name[0] != '.') {
++					snprintf(caches, sizeof(caches), "%s/%.*s/Library/Caches", base, (int)entry->d_namlen, entry->d_name);
++					total_removed += native_ls_drop_in_dir(p, scratch, caches, ctx);
++				}
++				at += entry->d_reclen;
++			}
++		}
++		if (uio) uio_free(uio);
++		if (buffer) kfree_data(buffer, 4096);
++		vnode_put(vp);
++	}
++	native_ls_store_status = total_removed;
++	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -9076,6 +9197,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++	if (!error) native_staged_apps_union(p, scratch);
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;

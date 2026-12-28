@@ -1474,3 +1474,11 @@ extern "C" IOService *native_adreno_published_service()
 {
     return g.service;
 }
+extern "C" void native_adreno_wait_display_idle(uint32_t timeout_us)
+{
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.ring || recovering())return;
+    const uint32_t target=g.ring->lastSubmitted();
+    if(!target)return;
+    uint32_t observed=0;
+    (void)g.ring->observeFence(target,&g.clock,timeout_us,&observed);
+}

@@ -196,6 +196,123 @@ for i in range(BASE, len(slots)):
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
+
+# Patch assembled tree's NativeLegacyDisplay.cpp in place (idempotent) for SM8750 60 FPS:
+# 1) 64 KiB branchless half LUT + 4-pixel unrolled 64-bit WC burst convertHalfRows (13.7 ms -> ~2 ms)
+# 2) Skip redundant 25.6 MB flush_dcache64 when Adreno 830 proves full hardware coherence (coh >= 2)
+#    and record flush timing in native_legacy_flush_last_ticks for telemetry.
+_nld_path = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+_nld_src = _nld_path.read_text()
+if '/* DADA_FAST_HALF_COPY */' not in _nld_src:
+    _old_half = '''static uint8_t *halfTable() {
+    static uint8_t *table;
+    if(table)return table;
+    uint8_t *made=static_cast<uint8_t *>(IOMalloc(32768));
+    if(!made)return nullptr;
+    unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));
+    const uint16_t *thresholds=mode==2?native_half::kEncoded:native_half::kLinear;
+    unsigned code=0;
+    for(unsigned bits=0;bits<32768;++bits) {
+        while(code<255 && bits>=thresholds[code])++code;
+        made[bits]=(bits>=0x7c00)?(bits==0x7c00?255:0):uint8_t(code);
+    }
+    if(!__sync_bool_compare_and_swap(&table,(uint8_t *)nullptr,made))IOFree(made,32768);
+    return table;
+}
+// Rows of RGBA half floats to the scanout's BGRA rows (alpha opaque). Returns false when the table cannot be made or a row runs past either end.
+static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                            uint32_t width,uint32_t height) {
+    const uint8_t *table=halfTable();
+    if(!table || dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*8 || !height ||
+       dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(height-1)+uint64_t(width)*8>srcLength)return false;
+    for(uint32_t y=0;y<height;++y) {
+        const uint64_t *in=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
+        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
+        for(uint32_t x=0;x<width;++x) {
+            const uint64_t p=in[x];
+            const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
+            const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
+            out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+        }
+    }
+    return true;
+}'''
+    _new_half = '''/* DADA_FAST_HALF_COPY */
+extern "C" volatile uint32_t native_adreno_io_coherent __attribute__((weak_import));
+extern "C" void native_adreno_wait_display_idle(uint32_t timeout_us) __attribute__((weak_import));
+extern "C" volatile uint64_t native_legacy_flush_last_ticks;
+static uint8_t *halfTable() {
+    static uint8_t *table;
+    if(table)return table;
+    uint8_t *made=static_cast<uint8_t *>(IOMalloc(65536));
+    if(!made)return nullptr;
+    unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));
+    const uint16_t *thresholds=mode==2?native_half::kEncoded:native_half::kLinear;
+    unsigned code=0;
+    for(unsigned bits=0;bits<32768;++bits) {
+        while(code<255 && bits>=thresholds[code])++code;
+        made[bits]=(bits>=0x7c00)?(bits==0x7c00?255:0):uint8_t(code);
+    }
+    bzero(made+32768,32768);
+    if(!__sync_bool_compare_and_swap(&table,(uint8_t *)nullptr,made))IOFree(made,65536);
+    return table;
+}
+// Fast branchless 64 KiB LUT + 4-pixel unrolled 64-bit WC burst conversion (RGBA16F -> BGRA8).
+static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                            uint32_t width,uint32_t height) {
+    const uint8_t *table=halfTable();
+    if(!table || dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*8 || !height ||
+       dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(height-1)+uint64_t(width)*8>srcLength)return false;
+    const uintptr_t dstBase=reinterpret_cast<uintptr_t>(dst);
+    const bool aligned8=((dstBase&7u)==0u && (dstStride&7u)==0u);
+    for(uint32_t y=0;y<height;++y) {
+        const uint64_t *in=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
+        uint32_t *out32=const_cast<uint32_t *>(reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y));
+        uint32_t x=0;
+        if(aligned8) {
+            uint64_t *out64=reinterpret_cast<uint64_t *>(out32);
+            const uint32_t limit=width&~3u;
+            for(;x<limit;x+=4) {
+                __builtin_prefetch(in+x+16,0,0);
+                const uint64_t p0=in[x],p1=in[x+1],p2=in[x+2],p3=in[x+3];
+                const uint32_t c0=0xff000000u|(uint32_t(table[p0&0xffffu])<<16)|(uint32_t(table[(p0>>16)&0xffffu])<<8)|uint32_t(table[(p0>>32)&0xffffu]);
+                const uint32_t c1=0xff000000u|(uint32_t(table[p1&0xffffu])<<16)|(uint32_t(table[(p1>>16)&0xffffu])<<8)|uint32_t(table[(p1>>32)&0xffffu]);
+                const uint32_t c2=0xff000000u|(uint32_t(table[p2&0xffffu])<<16)|(uint32_t(table[(p2>>16)&0xffffu])<<8)|uint32_t(table[(p2>>32)&0xffffu]);
+                const uint32_t c3=0xff000000u|(uint32_t(table[p3&0xffffu])<<16)|(uint32_t(table[(p3>>16)&0xffffu])<<8)|uint32_t(table[(p3>>32)&0xffffu]);
+                out64[x>>1]=uint64_t(c0)|(uint64_t(c1)<<32);
+                out64[(x>>1)+1]=uint64_t(c2)|(uint64_t(c3)<<32);
+            }
+        }
+        for(;x<width;++x) {
+            const uint64_t p=in[x];
+            out32[x]=0xff000000u|(uint32_t(table[p&0xffffu])<<16)|(uint32_t(table[(p>>16)&0xffffu])<<8)|uint32_t(table[(p>>32)&0xffffu]);
+        }
+    }
+    return true;
+}'''
+    _old_flush = '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);'
+    _new_flush = '''        {
+            static int waitGpu=-1;
+            if(waitGpu<0){unsigned v=1;PE_parse_boot_argn("fb-gpu-wait",&v,sizeof v);waitGpu=(v!=0)?1:0;}
+            if(waitGpu==1 && &native_adreno_wait_display_idle) {
+                native_adreno_wait_display_idle(15000u);
+            }
+            uint64_t flushStart=0;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(flushStart));
+            static int cohSkip=-1;
+            if(cohSkip<0){unsigned v=0;PE_parse_boot_argn("fb-coh-skip",&v,sizeof v);cohSkip=(v!=0)?1:0;}
+            const uint32_t coh=(&native_adreno_io_coherent)?__atomic_load_n(&native_adreno_io_coherent,__ATOMIC_ACQUIRE):0u;
+            if(!(cohSkip==1 && coh>=2u)) {
+                flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+            }
+            uint64_t flushEnd=0;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(flushEnd));
+            native_legacy_flush_last_ticks=flushEnd-flushStart;
+        }'''
+    require(_old_half in _nld_src, 'NativeLegacyDisplay.cpp convertHalfRows anchor found')
+    require(_old_flush in _nld_src, 'NativeLegacyDisplay.cpp flush_dcache64 anchor found')
+    _nld_src = _nld_src.replace(_old_half, _new_half, 1).replace(_old_flush, _new_flush, 1)
+    if _nld_path.is_symlink():
+        _nld_path.unlink()
+    _nld_path.write_text(_nld_src)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 
@@ -317,6 +434,32 @@ def compile_cpp(src, dst, extra=()):
     run(cmd, cwd=r['directory'])
 
 
+def compile_c(src, dst, extra=()):
+    cmd, args, i = [], r['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if i == 0 and value.endswith('clang++'):
+            cmd.append(value[:-2])
+        elif value == r['file']:
+            cmd += ['-x', 'c', '-std=gnu11', str(src)]
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ', '-x'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif (value.startswith('-W') or value.startswith('-std=') or value.startswith('-stdlib=')
+              or value in ('-fno-rtti', '-fno-exceptions', '-fapple-kext', '-fno-use-cxa-atexit')):
+            pass
+        else:
+            cmd.append(value)
+        i += 1
+    cmd += ['-Oz', '-Wno-unused-parameter', '-Wno-unused-function',
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    run(cmd, cwd=r['directory'])
+
+
 pkg = DEVICE / 'package'
 source = pkg / 'LegacyDisplayProbe.cpp'
 keystore_source = pkg / 'KeyStoreProbe.cpp'
@@ -344,20 +487,16 @@ dada_stubs = '''
 // Strong no-op stubs for SM8550/optional board probes not yet ported to Xiaomi 15 (dada, SM8750).
 extern "C" {
 volatile uint32_t sheng_power_mode = 0;
-int32_t qcom_dsi_backlight_set_level(int32_t) { return -1; }
 void sheng_thermal_probe(void) {}
 void sheng_thermal_level_probe(void) {}
-void sheng_cpufreq_probe(void) {}
 void pagani_gpu_start(void);
 void sheng_gpu_power_probe(void) { pagani_gpu_start(); }
-void fuxi_cpufreq_display_power(bool) {}
 void fuxi_gpu_display_power(bool) {}
 void fuxi_wifi_display_power(bool) {}
 volatile uint32_t native_gpu_power_stage = 0, native_gpu_metal_stage = 0, native_gpu_probe_done = 0;
 int32_t native_gpu_zap[8] = {};
 volatile uint32_t native_gpu_dcvs[15] = {};
 volatile uint32_t native_gpu_dcvs_windows[8] = {};
-volatile int native_staged_union_stage = 0, native_staged_union_status = 0;
 volatile int native_appsync_lib_stage = 0, native_appsync_lib_status = 0;
 volatile int native_appsync_sb_stage = 0, native_appsync_sb_status = 0;
 volatile int32_t native_audio_stats[16] = {}, native_audio_service[10] = {};
@@ -491,7 +630,10 @@ _strong_in_support = {
     'native_gpu_probe_done', 'native_gpu_zap', 'native_gpu_dcvs', 'native_gpu_dcvs_windows',
     'native_audio_stats', 'native_audio_service', 'native_mic_stats', 'native_mic_capture',
     'native_wifi_stats', 'native_wifi_ep', 'native_wifi_mhi',
-    'native_haptics_stats',
+    'native_haptics_stats', 'fuxi_cpufreq_snap_line',
+    'qcom_dpu9_fuxi_backend_probe', 'native_dpu9_stats', 'native_dpu9_ubwc_diag',
+    'native_dpu_ubwc_companion_matches',
+    'qcom_dsi_backlight_display_power', 'native_backlight_stats',
 }
 _seen_weak = set(_strong_in_support)
 _weak_lines = [
@@ -609,10 +751,31 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NetworkStackProbe.cpp',
      OUT / 'NetworkStackProbe.o', netstack_late])
 
+cpufreq_source = pkg / 'DadaCpuFreq.cpp'
+compile_cpp(cpufreq_source, OUT / 'DadaCpuFreq.o')
+dpu_survey_source = pkg / 'DadaDpuSurvey.cpp'
+compile_cpp(dpu_survey_source, OUT / 'DadaDpuSurvey.o')
+dpu12_source = pkg / 'DadaDpu12Backend.cpp'
+compile_cpp(dpu12_source, OUT / 'DadaDpu12Backend.o', extra=['-I', str(ROOT / 'drivers/GopFramebuffer')])
+
+wifi_dir = DEVICE / 'drivers/DadaWifi'
+wifi_inc = ['-I', str(wifi_dir), '-Wno-error', '-Wno-unused-function', '-Wno-unused-variable',
+            '-Wno-missing-field-initializers', '-Wno-sign-compare', '-Wno-implicit-fallthrough']
+wifi_objs = []
+for stem in ('Sm8750Wifi.cpp', 'DadaWifiProbe.cpp', 'DadaWifiNet.cpp'):
+    obj_out = OUT / (stem.replace('.cpp', '.o'))
+    compile_cpp(wifi_dir / stem, obj_out, extra=wifi_inc)
+    wifi_objs.append(obj_out)
+for stem in ('WifiFirmware.c', 'WifiQrtr.c', 'WifiProfileFile.c', 'FatVolume.c'):
+    obj_out = OUT / (stem.replace('.c', '.o'))
+    compile_c(wifi_dir / stem, obj_out, extra=['-I', str(wifi_dir)])
+    wifi_objs.append(obj_out)
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'LegacyWeakDefaults.o',
+     OUT / 'DadaCpuFreq.o', OUT / 'DadaDpuSurvey.o', OUT / 'DadaDpu12Backend.o', *wifi_objs,
      gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      netstack_late])
@@ -641,6 +804,7 @@ sources = [
     pkg / 'AksDiagExport.h',
     aes_probe_source,
     netstack_source,
+    cpufreq_source,
     pkg / 'BootLatencyTrace.h',
     ABI_PATH,
     AES_ABI_PATH,

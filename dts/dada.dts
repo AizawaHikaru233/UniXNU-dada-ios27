@@ -52,4 +52,11 @@
         status = "okay";
         unixnu,adt-name = "ufshc";
     };
+
+    wlan {
+        compatible = "qcom,wcn7860";
+        status = "okay";
+        unixnu,adt-name = "wlan";
+        local-mac-address = [02 50 49 41 4e 01];
+    };
 };

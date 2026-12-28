@@ -571,13 +571,8 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
         '''    const bool eligible_occ_clone = fast_small_shader && (eligible_w128_retry || eligible_cs_w8_occ_retry);''',
         'eligible_occ_clone fast_small_shader guard',
     )
-    must_rep_pipe(
-        '''    nir_shader *safe_delay_nir =
-        (safe_compiler && safe_compiler != compiler && nir_uses_fp16)''',
-        '''    nir_shader *safe_delay_nir =
-        (fast_small_shader && safe_compiler && safe_compiler != compiler && nir_uses_fp16)''',
-        'safe_delay_nir fast_small_shader guard',
-    )
+    # NOTE: Keep safe_delay_nir ALWAYS enabled (even on giant >2500-instr Liquid Glass FP16 shaders):
+    # ir3_bin_uses_relgpr_a0() triggers a mandatory Adreno FP16 delay-slot correctness workaround.
     must_rep_pipe(
         '''    if (spill_retry_nir) {
         if (v->info.double_threadsize && v->pvtmem_size > 0u) {''',
@@ -630,16 +625,17 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
         const BOOL tryPersistentHome = darwinCacheVolatile;
 #endif
         if (tryPersistentHome && ident.length > 0) {
+            NSString *verSub = [subName stringByAppendingString:@"-safe2"];
             if (home.length > 1 && ![home containsString:@"/tmp"] && ![home isEqualToString:@"/var/empty"]) {
                 NSString *dir = [[[[home stringByAppendingPathComponent:@"Library"]
                                    stringByAppendingPathComponent:@"Caches"]
                                   stringByAppendingPathComponent:ident]
-                                 stringByAppendingPathComponent:subName];
+                                 stringByAppendingPathComponent:verSub];
                 if (tryDir(dir, nullptr, NO)) return dir;
             }
 #if !TARGET_OS_OSX
             NSString *mobileDir = [[@"/private/var/mobile/Library/Caches" stringByAppendingPathComponent:ident]
-                                   stringByAppendingPathComponent:subName];
+                                   stringByAppendingPathComponent:verSub];
             if (tryDir(mobileDir, nullptr, NO)) return mobileDir;
 #endif
         }
@@ -678,8 +674,370 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
         // Prefer reboot-persistent per-user cache directories first''',
         'sysWrite TARGET_OS_OSX close',
     )
+    must_rep_mm(
+        '''__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {''',
+        '''static BOOL (*gOrigInitBLControl)(id, SEL, long long) = nullptr;
+static BOOL (*gOrigSetPropForKeyClient)(id, SEL, id, id, id) = nullptr;
+static id (*gOrigCopyPropForKeyClient)(id, SEL, id, id) NS_RETURNS_RETAINED = nullptr;
+static id (*gOrigCopyPropForKey)(id, SEL, id) NS_RETURNS_RETAINED = nullptr;
+static void (*gOrigSendNotifForKeyVal)(id, SEL, id, id) = nullptr;
+static io_service_t gDadaBlService = IO_OBJECT_NULL;
+static std::atomic<uint32_t> gDadaBlBridgeLogs{0};
+static std::atomic<float> gDadaLastBrightness01{0.38f};
+
+static NSDictionary *dada_make_bl_dict(id orig) {
+    const float b = gDadaLastBrightness01.load(std::memory_order_relaxed);
+    const float nits = 2.0f + b * 498.0f;
+    if ([orig isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *mut = [static_cast<NSDictionary *>(orig) mutableCopy];
+        mut[@"Brightness"] = @(b);
+        mut[@"Nits"] = @(nits);
+        mut[@"NitsPhysical"] = @(nits);
+        return [mut copy];
+    }
+    return @{@"Brightness": @(b), @"Nits": @(nits), @"NitsPhysical": @(nits)};
+}
+
+static void dada_send_bl_q16(float level01, NSString *key, id rawVal, bool rememberSlider) {
+    if (level01 < 0.0f) level01 = 0.0f;
+    if (level01 > 1.0f) level01 = 1.0f;
+    if (rememberSlider) {
+        gDadaLastBrightness01.store(level01, std::memory_order_relaxed);
+    }
+    const int32_t q16 = static_cast<int32_t>(level01 * 65536.0f + 0.5f);
+    if (gDadaBlService == IO_OBJECT_NULL) {
+        gDadaBlService = IOServiceGetMatchingService(static_cast<mach_port_t>(0),
+                                                     IOServiceMatching("AppleARMBacklight"));
+        if (gDadaBlService == IO_OBJECT_NULL) {
+            gDadaBlService = IOServiceGetMatchingService(static_cast<mach_port_t>(0),
+                                                         IOServiceMatching("IOMobileFramebufferLegacy"));
+        }
+    }
+    kern_return_t kr = KERN_FAILURE;
+    using SetPropFn = kern_return_t (*)(io_registry_entry_t, CFStringRef, CFTypeRef);
+    static SetPropFn sSetProp = reinterpret_cast<SetPropFn>(dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperty"));
+    if (gDadaBlService != IO_OBJECT_NULL && sSetProp != nullptr) {
+        NSNumber *num = @(q16);
+        kr = sSetProp(gDadaBlService, CFSTR("IOMFBBrightnessLevel"), (__bridge CFTypeRef)num);
+    }
+    const uint32_t n = gDadaBlBridgeLogs.fetch_add(1u, std::memory_order_relaxed);
+    if (n < 16u || kr != KERN_SUCCESS) {
+        os_log(nm_v2_os_log(), "dada-bl-bridge: key=%{public}@ val=%{public}@ q16=%d svc=0x%x kr=0x%x",
+               key, rawVal, q16, static_cast<unsigned>(gDadaBlService), static_cast<unsigned>(kr));
+    }
+}
+
+static BOOL dada_hook_initBLControl(id self, SEL _cmd, long long mode) {
+    os_log(nm_v2_os_log(), "dada-bl-bridge: initBLControl:%lld -> %lld", mode, mode == 3 ? 1LL : mode);
+    return gOrigInitBLControl ? gOrigInitBLControl(self, _cmd, mode == 3 ? 1LL : mode) : NO;
+}
+
+static BOOL dada_hook_setPropForKeyClient(id self, SEL _cmd, id prop, id key, id client) {
+    BOOL handledDisplayBrt = NO;
+    if ([key isKindOfClass:[NSString class]]) {
+        NSString *k = static_cast<NSString *>(key);
+        if ([k isEqualToString:@"DisplayBrightness"] || [k isEqualToString:@"DisplayBrightness2"]) {
+            if ([prop isKindOfClass:[NSDictionary class]]) {
+                id b = [static_cast<NSDictionary *>(prop) objectForKey:@"Brightness"];
+                if ([b isKindOfClass:[NSNumber class]]) {
+                    dada_send_bl_q16([static_cast<NSNumber *>(b) floatValue], k, prop, true);
+                    handledDisplayBrt = YES;
+                }
+            } else if ([prop isKindOfClass:[NSNumber class]]) {
+                dada_send_bl_q16([static_cast<NSNumber *>(prop) floatValue], k, prop, true);
+                handledDisplayBrt = YES;
+            }
+        } else if ([k isEqualToString:@"DisplayBrightnessFactor"] ||
+                   [k isEqualToString:@"DisplayBrightnessFactorWithFade"]) {
+            if ([prop isKindOfClass:[NSNumber class]]) {
+                const float f = [static_cast<NSNumber *>(prop) floatValue];
+                if (f <= 0.001f) dada_send_bl_q16(0.0f, k, prop, false);
+            }
+        }
+    }
+    const BOOL origOk = gOrigSetPropForKeyClient ? gOrigSetPropForKeyClient(self, _cmd, prop, key, client) : NO;
+    if (handledDisplayBrt) {
+        if (gOrigSendNotifForKeyVal) {
+            gOrigSendNotifForKeyVal(self, sel_registerName("sendNotificationForKey:withValue:"),
+                                    key, dada_make_bl_dict(prop));
+        }
+        return YES;
+    }
+    return origOk;
+}
+
+static NS_RETURNS_RETAINED id dada_hook_copyPropForKeyClient(id self, SEL _cmd, id key, id client) {
+    id orig = gOrigCopyPropForKeyClient ? gOrigCopyPropForKeyClient(self, _cmd, key, client) : nil;
+    if ([key isKindOfClass:[NSString class]]) {
+        NSString *k = static_cast<NSString *>(key);
+        if ([k isEqualToString:@"DisplayBrightness"] || [k isEqualToString:@"DisplayBrightness2"]) {
+            return dada_make_bl_dict(orig);
+        }
+    }
+    return orig;
+}
+
+static NS_RETURNS_RETAINED id dada_hook_copyPropForKey(id self, SEL _cmd, id key) {
+    id orig = gOrigCopyPropForKey ? gOrigCopyPropForKey(self, _cmd, key) : nil;
+    if ([key isKindOfClass:[NSString class]]) {
+        NSString *k = static_cast<NSString *>(key);
+        if ([k isEqualToString:@"DisplayBrightness"] || [k isEqualToString:@"DisplayBrightness2"]) {
+            return dada_make_bl_dict(orig);
+        }
+    }
+    return orig;
+}
+
+static void dada_hook_sendNotifForKeyVal(id self, SEL _cmd, id key, id val) {
+    if ([key isKindOfClass:[NSString class]]) {
+        NSString *k = static_cast<NSString *>(key);
+        if ([k isEqualToString:@"DisplayBrightness"] || [k isEqualToString:@"DisplayBrightness2"]) {
+            val = dada_make_bl_dict(val);
+        }
+    }
+    if (gOrigSendNotifForKeyVal) gOrigSendNotifForKeyVal(self, _cmd, key, val);
+}
+
+static void dada_install_corebrightness_bridge(void) {
+    @autoreleasepool {
+        dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
+        Class cls = objc_getClass("BrightnessSystemInternal");
+        if (!cls) {
+            os_log(nm_v2_os_log(), "dada-bl-bridge: BrightnessSystemInternal not found");
+            return;
+        }
+        if (Method m = class_getInstanceMethod(cls, sel_registerName("initBLControl:"))) {
+            gOrigInitBLControl = reinterpret_cast<decltype(gOrigInitBLControl)>(
+                method_setImplementation(m, reinterpret_cast<IMP>(dada_hook_initBLControl)));
+        }
+        if (Method m = class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:client:"))) {
+            gOrigSetPropForKeyClient = reinterpret_cast<decltype(gOrigSetPropForKeyClient)>(
+                method_setImplementation(m, reinterpret_cast<IMP>(dada_hook_setPropForKeyClient)));
+        }
+        if (Method m = class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:client:"))) {
+            gOrigCopyPropForKeyClient = reinterpret_cast<decltype(gOrigCopyPropForKeyClient)>(
+                method_setImplementation(m, reinterpret_cast<IMP>(dada_hook_copyPropForKeyClient)));
+        }
+        if (Method m = class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:"))) {
+            gOrigCopyPropForKey = reinterpret_cast<decltype(gOrigCopyPropForKey)>(
+                method_setImplementation(m, reinterpret_cast<IMP>(dada_hook_copyPropForKey)));
+        }
+        if (Method m = class_getInstanceMethod(cls, sel_registerName("sendNotificationForKey:withValue:"))) {
+            gOrigSendNotifForKeyVal = reinterpret_cast<decltype(gOrigSendNotifForKeyVal)>(
+                method_setImplementation(m, reinterpret_cast<IMP>(dada_hook_sendNotifForKeyVal)));
+        }
+        os_log(nm_v2_os_log(), "dada-bl-bridge: installed init=%d set=%d copyC=%d copy=%d notif=%d",
+               gOrigInitBLControl != nullptr, gOrigSetPropForKeyClient != nullptr,
+               gOrigCopyPropForKeyClient != nullptr, gOrigCopyPropForKey != nullptr,
+               gOrigSendNotifForKeyVal != nullptr);
+    }
+}
+
+__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+    {
+        char a830Args[2048] = {};
+        size_t a830Sz = sizeof(a830Args) - 1;
+        if (sysctlbyname("kern.bootargs", a830Args, &a830Sz, nullptr, 0) == 0) {
+            if (const char *tok = nm_v2_bootarg_token(a830Args, "a830-safe=")) {
+                const unsigned long mask = strtoul(tok + 10, nullptr, 0);
+                if (mask & 1u) setenv("NM_A830_CONCURRENT_BIN", "0", 1);
+                if (mask & 2u) setenv("NATIVE_METAL_DISABLE_HW_VSC", "1", 1);
+                if (mask & 4u) {
+                    setenv("NATIVE_METAL_DISABLE_A830_GENERIC_CLEAR", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP", "1", 1);
+                }
+                if (mask & 8u) {
+                    setenv("NATIVE_METAL_DISABLE_LAZY_PASS_SYNC", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_FAST_SYNC", "1", 1);
+                    setenv("NM_A830_NO_PC1_WFI", "1", 1);
+                }
+                if (mask & 16u) {
+                    setenv("NATIVE_METAL_DISABLE_A750_LINEAR_FB_GMEM", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_A750_FB_VSC", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_VSC_EMPTY_TILE_SKIP", "1", 1);
+                    setenv("NATIVE_METAL_NO_DEFER_FB_SYNC", "1", 1);
+                }
+                if (mask & 32u) setenv("NM_DISABLE_A830_FASTPATH", "1", 1);
+                if (mask & 64u) setenv("NATIVE_METAL_PREFER_SYSMEM_1X", "1", 1);
+                if (mask & 128u) {
+                    setenv("NM_A830_NO_SUBPASS_FENCE", "1", 1);
+                    setenv("NATIVE_METAL_FB_FETCH_PER_DRAW_WFI", "1", 1);
+                }
+                if (mask & 256u) setenv("NM_V2_DISABLE_BB_ASYNC", "1", 1);
+                if (mask & 512u) {
+                    setenv("NATIVE_METAL_DISABLE_A830_TURNIP_AUTOTUNE", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_A830_SYSMEM_FBFETCH_1DRAW", "1", 1);
+                    setenv("NATIVE_METAL_TILE_END_WFI", "1", 1);
+                }
+                if (mask & 1024u) {
+                    setenv("NATIVE_METAL_DISABLE_UBWC", "1", 1);
+                    setenv("NM_A830_NO_PRIVATE_UBWC", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_A830_DEPTH_UBWC", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_D32FS8_UBWC", "1", 1);
+                }
+                if (mask & 2048u) {
+                    setenv("NATIVE_METAL_DISABLE_HEAP_TILED", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_TILED_MIPS", "1", 1);
+                }
+                if (mask & 4096u) {
+                    setenv("NM_DISABLE_SDS", "1", 1);
+                    setenv("NM_DISABLE_BINNING_VS", "1", 1);
+                    setenv("NM_DISABLE_UBER_SPEC", "1", 1);
+                    setenv("NM_A830_NO_PC4A_UBO", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_EMPTY_PASS_ELIDE", "1", 1);
+                    setenv("NATIVE_METAL_DISABLE_INLINE_FB_LOAD", "1", 1);
+                }
+                if (mask & 8192u) {
+                    setenv("NM_A830_NO_WS_ASYNC_SUBMIT", "1", 1);
+                    setenv("NM_V2_WS_INLINE_COMMIT", "1", 1);
+                    setenv("NM_V2_WS_SYNC_CAW", "1", 1);
+                    setenv("NM_V2_DISABLE_BB_ASYNC", "1", 1);
+                }
+                if (mask & 16384u) {
+                    setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
+                }
+            }
+            if (nm_v2_bootarg_token(a830Args, "a830-trace=1") != nullptr) {
+                setenv("NM_A830_CC_TRACE", "1", 1);
+            }
+        }
+    }
+    if (const char *p = getprogname(); p != nullptr && strcmp(p, "backboardd") == 0) {
+        dada_install_corebrightness_bridge();
+    }''',
+        'a830-safe boot-arg kill-switches',
+    )
+    must_rep_mm(
+        '''- (void)endEncoding {
+    if (_ended) return;
+    NM_CPUPROF_SCOPE(kNmProfEndEnc);''',
+        '''- (void)endEncoding {
+    if (_ended) return;
+    static const BOOL sCcTrace = []() -> BOOL {
+        const char *e = getenv("NM_A830_CC_TRACE");
+        return (e && e[0] != '\\0' && e[0] != '0' && nm_v2_is_window_server_proc()) ? YES : NO;
+    }();
+    if (__builtin_expect(sCcTrace, 0)) {
+        static std::atomic<uint64_t> sTraceWinSec{0};
+        static std::atomic<uint32_t> sTraceWinCnt{0};
+        const uint64_t sec = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 2000000000ULL;
+        uint64_t prev = sTraceWinSec.load(std::memory_order_relaxed);
+        if (sec != prev && sTraceWinSec.compare_exchange_strong(prev, sec, std::memory_order_relaxed)) {
+            sTraceWinCnt.store(0u, std::memory_order_relaxed);
+        }
+        const uint32_t seq = sTraceWinCnt.fetch_add(1u, std::memory_order_relaxed);
+        if (seq < 48u) {
+            NMV2Texture *c0 = _colorAttachments[0];
+            const MTLScissorRect sc = (_slots && _scissorCount > 0u) ? _slots->scissors[0] : MTLScissorRect{0, 0, 0, 0};
+            os_log(nm_v2_os_log(),
+                   "cc-rp #%u %ux%u c=%u ds=%u m=%u c0(f=%u mf=%lu l=%u %lux%lu ld=%u st=%u ios=%d) res=0x%x fb=0x%x full=%d sc=(%lu,%lu %lux%lu) cbD=%u",
+                   seq, _savedRp.render_width, _savedRp.render_height, _savedRp.color_count, _savedRp.has_depth_stencil,
+                   _savedRp.render_mode, c0 ? (unsigned)c0->_nmPixelFormat : 0u,
+                   c0 ? (unsigned long)c0->_desc.pixelFormat : 0ul, c0 ? (unsigned)c0->_layout : 0u,
+                   c0 ? (unsigned long)c0->_desc.width : 0ul, c0 ? (unsigned long)c0->_desc.height : 0ul,
+                   _savedRp.color_count > 0u ? (unsigned)_savedRp.colors[0].load_action : 0u,
+                   _savedRp.color_count > 0u ? (unsigned)_savedRp.colors[0].store_action : 0u,
+                   (c0 && (c0->_iosurface || c0->_iosurfaceRoot || c0->_iosurfaceShadowRoot)) ? 1 : 0,
+                   _savedResolveMask, _fbDirtyMask, (int)_fbDirtyFullRt,
+                   (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height,
+                   _cmdBuf ? _cmdBuf->_diagDrawCount : 0u);
+        }
+    }
+    NM_CPUPROF_SCOPE(kNmProfEndEnc);''',
+        'a830-trace backboardd render pass tracer',
+    )
+    must_rep_mm(
+        '''            _lastPendingDrawIb = ib;
+            _fbDirtyMask |= _pipeline->_fsColorWriteMask;
+            _cmdBuf->_diagDrawCount += 1u;''',
+        '''            _lastPendingDrawIb = ib;
+            if (_pipeline->_fsColorWriteMask != 0u) {
+                _fbDirtyMask |= _pipeline->_fsColorWriteMask;
+                _fbDirtyFullRt = YES;
+                _fbDirtyRectCount = 0u;
+            }
+            _cmdBuf->_diagDrawCount += 1u;''',
+        'fast-path indexed draw _fbDirtyFullRt tracking',
+    )
     mm_path.write_text(mmtxt)
-    print('Applied ir3_spill 4x compaction, fast-compile guard (>2500 instrs), and persistent iOS shader cache', flush=True)
+
+    # Adreno 830 FB-fetch raster-order & unaligned partial LINEAR clear correctness fixes:
+    emit_path = nm_dir / 'cpp/pm4-a740/src/emitter.cpp'
+    etxt = emit_path.read_text()
+    def must_rep_file(txt: str, old: str, new: str, label: str) -> str:
+        if old not in txt:
+            raise SystemExit(f'Failed to match {label}')
+        return txt.replace(old, new, 1)
+    etxt = must_rep_file(
+        etxt,
+        '''                    const bool want_flush =
+                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);''',
+        '''                    const bool want_flush =
+                        pstate.pass_raster_order_feedback || reads_fb;''',
+        'emitter.cpp SYSMEM FB-fetch want_flush',
+    )
+    etxt = must_rep_file(
+        etxt,
+        '''                            const bool gmem_fb_order = raster_order_feedback;''',
+        '''                            const bool gmem_fb_order = raster_order_feedback || (gmem_fb_fetch_mask != 0u);''',
+        'emitter.cpp GMEM FB-fetch gmem_fb_order',
+    )
+    etxt = must_rep_file(
+        etxt,
+        '''                    cur_pass_state.pass_raster_order_feedback = raster_order_feedback;
+                    cur_pass_state.single_prim_flush_active = raster_order_feedback;''',
+        '''                    cur_pass_state.pass_raster_order_feedback = raster_order_feedback;
+                    cur_pass_state.single_prim_flush_active = sys_fb_raster_order;''',
+        'emitter.cpp single_prim_flush_active init',
+    )
+    emit_path.write_text(etxt)
+
+    sys3d_path = nm_dir / 'cpp/pm4-a740/src/sysmem_3d.cpp'
+    s3txt = sys3d_path.read_text()
+    s3txt = must_rep_file(
+        s3txt,
+        '''    if (att.layout == NM_LAYOUT_TILED_6_3) {
+        return (clear_w % 16u) == 0u && (clear_h % 4u) == 0u;
+    }''',
+        '''    if (att.layout == NM_LAYOUT_TILED_6_3 || att.layout == NM_LAYOUT_LINEAR) {
+        return (clear_w % 16u) == 0u && (clear_h % 4u) == 0u;
+    }''',
+        'sysmem_3d.cpp LINEAR generic clear alignment',
+    )
+    sys3d_path.write_text(s3txt)
+
+    # Critical Adreno 830 fix: prepare_submit_ib_segments_with_manifest (the production raw-tunnel
+    # submit path) must accept CP_SET_AMBLE(BIN_PREAMBLE) IB2 patches identically to submit_ibs_internal.
+    rust_be_path = nm_dir / 'rust/backend-xnu-adreno/src/lib.rs'
+    rbtxt = rust_be_path.read_text()
+    rbtxt = must_rep_file(
+        rbtxt,
+        '''                            let pkt_span = if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
+                                && ib1_words[ib1_off - 1] == CP_INDIRECT_BUFFER_PKT7_HDR_3
+                                && ib1_words[ib1_off + 2] == p.ib2_word_count
+                            {
+                                Some((ib1_off - 1, ib1_off + 3))
+                            } else if ib1_off >= 2
+                                && ib1_words[ib1_off - 2] == CP_LOAD_STATE6_FRAG_PKT7_HDR_3''',
+        '''                            let pkt_span = if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
+                                && ib1_words[ib1_off - 1] == CP_INDIRECT_BUFFER_PKT7_HDR_3
+                                && ib1_words[ib1_off + 2] == p.ib2_word_count
+                            {
+                                Some((ib1_off - 1, ib1_off + 3))
+                            } else if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
+                                && ib1_words[ib1_off - 1] == CP_SET_AMBLE_PKT7_HDR_3
+                                && (ib1_words[ib1_off + 2] & 0x000F_FFFF) == p.ib2_word_count
+                                && ((ib1_words[ib1_off + 2] >> 20) & 0x3) <= 2
+                                && (ib1_words[ib1_off + 2] & 0xFFC0_0000) == 0
+                            {
+                                Some((ib1_off - 1, ib1_off + 3))
+                            } else if ib1_off >= 2
+                                && ib1_words[ib1_off - 2] == CP_LOAD_STATE6_FRAG_PKT7_HDR_3''',
+        'backend-xnu-adreno prepare_submit_ib_segments_with_manifest CP_SET_AMBLE',
+    )
+    rust_be_path.write_text(rbtxt)
+    print('Applied ir3_spill 4x compaction, fast-compile guard (>2500 instrs), persistent iOS shader cache, A830 FB-fetch/clear, and CP_SET_AMBLE prepare_submit fixes', flush=True)
 
 
 def main():
@@ -804,7 +1162,7 @@ def main():
     schema_inc = nm_dir / 'schema/include'
 
     pm4_flags = [
-        clangxx, *base_flags, '-std=c++20', '-DNM_PM4_CHIP=A8XX',
+        clangxx, *base_flags, '-std=c++20', '-DNM_PM4_CHIP=A8XX', '-DNM_DEFAULT_CHIP_ID=0x44050001u',
         '-I', schema_inc, '-I', pm4_dir / 'include',
         '-I', pm4_dir / 'third_party/mesa-registers/generated',
         '-I', pm4_dir / 'third_party/mesa-registers',
