@@ -351,8 +351,6 @@ void sheng_gpu_power_probe(void) { pagani_gpu_start(); }
 void fuxi_cpufreq_display_power(bool) {}
 void fuxi_gpu_display_power(bool) {}
 void fuxi_wifi_display_power(bool) {}
-void native_touch_probe(void) {}
-void native_hid_input_probe(void) {}
 volatile uint32_t native_gpu_power_stage = 0, native_gpu_metal_stage = 0, native_gpu_probe_done = 0;
 int32_t native_gpu_zap[8] = {};
 volatile uint32_t native_gpu_dcvs[15] = {};
@@ -363,8 +361,6 @@ volatile int native_appsync_sb_stage = 0, native_appsync_sb_status = 0;
 volatile int32_t native_audio_stats[16] = {}, native_audio_service[10] = {};
 volatile int32_t native_mic_stats[16] = {}, native_mic_capture[8] = {};
 volatile uint32_t native_wifi_stats[29] = {}, native_wifi_ep[16] = {}, native_wifi_mhi[16] = {};
-volatile uint32_t native_touch_contacts = 0, native_touch_hid_reports = 0, native_touch_irq_stats[4] = {};
-volatile int native_touch_last_x = 0, native_touch_last_y = 0;
 volatile int32_t native_haptics_stats[10] = {};
 volatile uint32_t sheng_system_sleeping = 0;
 bool sheng_sched_has_active_gpu_render(void) { return false; }
@@ -493,8 +489,7 @@ _strong_in_support = {
     'native_gpu_probe_done', 'native_gpu_zap', 'native_gpu_dcvs', 'native_gpu_dcvs_windows',
     'native_audio_stats', 'native_audio_service', 'native_mic_stats', 'native_mic_capture',
     'native_wifi_stats', 'native_wifi_ep', 'native_wifi_mhi',
-    'native_touch_contacts', 'native_touch_hid_reports', 'native_touch_irq_stats',
-    'native_touch_last_x', 'native_touch_last_y', 'native_haptics_stats',
+    'native_haptics_stats',
 }
 _seen_weak = set(_strong_in_support)
 _weak_lines = [

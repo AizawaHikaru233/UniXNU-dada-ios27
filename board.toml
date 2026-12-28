@@ -52,6 +52,7 @@ archives = [
   "component:AppleKeyStoreState",
   "device:scripts/build-dada-legacy-display-27.py",
   "device:scripts/build-dada-adreno830.py",
+  "device:scripts/build-dada-touch-hid-27.py",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 
@@ -172,6 +173,11 @@ kernel_args = [
   "pagani-gpu-dcvs=0",
   "gpu-addon=1",
   "sheng-gpu-metal-opens=0",
+  "offline-hid-input=1",
+  "offline-hid-home=1",
+  "touch-hid=1",
+  "dadatouch=1",
+  "buttons=1",
 ]
 
 [payload.adt]
