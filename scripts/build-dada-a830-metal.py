@@ -520,8 +520,166 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
     if old_var not in ptxt:
         raise SystemExit('Failed to match ir3_shader_get_variant in ir3_pipeline.cpp')
     ptxt = ptxt.replace(old_var, new_var, 1)
+
+    # Fast cold boot on giant iOS 27 QuartzCore uber-shaders (>2500 NIR instructions):
+    # skip speculative multi-pass optimization clones (which recompiled 4859-block shaders
+    # 6-8x in a row = ~60s on boot) while keeping all passes for normal shaders and keeping
+    # the wave64 failure fallback intact.
+    def must_rep_pipe(old: str, new: str, label: str) -> None:
+        nonlocal ptxt
+        if old not in ptxt:
+            raise SystemExit(f'Failed to match {label} in ir3_pipeline.cpp')
+        ptxt = ptxt.replace(old, new, 1)
+
+    must_rep_pipe(
+        '''    nir_shader *pre_licm_nir = nullptr;
+    bool licm_changed = false;
+    if (!legacy_v34_mode() && !s_disable_licm && shader_has_loop(nir)) {''',
+        '''    const bool fast_small_shader = nir_instr_count_at_most(nir, 2500u);
+    nir_shader *pre_licm_nir = nullptr;
+    bool licm_changed = false;
+    if (!legacy_v34_mode() && !s_disable_licm && fast_small_shader && shader_has_loop(nir)) {''',
+        'pre_licm_nir fast_small_shader guard',
+    )
+    must_rep_pipe(
+        '''    nir_shader *pre_f2f32_phi_nir = nullptr;
+    if (!legacy_v34_mode() && shader_has_loop(nir)) {''',
+        '''    nir_shader *pre_f2f32_phi_nir = nullptr;
+    if (!legacy_v34_mode() && fast_small_shader && shader_has_loop(nir)) {''',
+        'pre_f2f32_phi_nir fast_small_shader guard',
+    )
+    must_rep_pipe(
+        '''    nir_shader *pre_hoist_nir =
+        (!legacy_v34_mode() &&
+         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))''',
+        '''    nir_shader *pre_hoist_nir =
+        (!legacy_v34_mode() && fast_small_shader &&
+         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))''',
+        'pre_hoist_nir fast_small_shader guard',
+    )
+    must_rep_pipe(
+        '''    nir_shader *pre_global_ir3_nir =
+        (!legacy_v34_mode() &&
+         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))''',
+        '''    nir_shader *pre_global_ir3_nir =
+        (!legacy_v34_mode() && fast_small_shader &&
+         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))''',
+        'pre_global_ir3_nir fast_small_shader guard',
+    )
+    must_rep_pipe(
+        '''    const bool eligible_occ_clone = eligible_w128_retry || eligible_cs_w8_occ_retry;''',
+        '''    const bool eligible_occ_clone = fast_small_shader && (eligible_w128_retry || eligible_cs_w8_occ_retry);''',
+        'eligible_occ_clone fast_small_shader guard',
+    )
+    must_rep_pipe(
+        '''    nir_shader *safe_delay_nir =
+        (safe_compiler && safe_compiler != compiler && nir_uses_fp16)''',
+        '''    nir_shader *safe_delay_nir =
+        (fast_small_shader && safe_compiler && safe_compiler != compiler && nir_uses_fp16)''',
+        'safe_delay_nir fast_small_shader guard',
+    )
+    must_rep_pipe(
+        '''    if (spill_retry_nir) {
+        if (v->info.double_threadsize && v->pvtmem_size > 0u) {''',
+        '''    if (spill_retry_nir) {
+        if (fast_small_shader && v->info.double_threadsize && v->pvtmem_size > 0u) {''',
+        'spill_retry_nir speculative guard',
+    )
     pipe_cpp.write_text(ptxt)
-    print('Applied ir3_spill OOM guard (<=32M pairs + NULL check) and wave64 retry on RA/spill failure', flush=True)
+
+    # Persistent iOS disk shader cache fix in NativeAdrenoMetalV2.mm:
+    # 1) Never route iOS daemons (backboardd) into volatile /private/var/tmp/NativeAdrenoMetal.cache/air-v3
+    #    (which launchd dirs_cleaner wipes on every reboot).
+    # 2) On iOS (!TARGET_OS_OSX), always try persistent ~/Library/Caches/<ident>/<subName> and
+    #    /private/var/mobile/Library/Caches/<ident>/<subName> FIRST before NSTemporaryDirectory().
+    mm_path = nm_dir / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
+    mmtxt = mm_path.read_text()
+
+    def must_rep_mm(old: str, new: str, label: str) -> None:
+        nonlocal mmtxt
+        if old not in mmtxt:
+            raise SystemExit(f'Failed to match {label} in NativeAdrenoMetalV2.mm')
+        mmtxt = mmtxt.replace(old, new, 1)
+
+    must_rep_mm(
+        '''    const BOOL darwinCacheVolatile = darwinCache.length == 0 || [darwinCache containsString:@"/tmp/"] ||
+                                     [darwinCache hasSuffix:@"/tmp"];
+    if (darwinCacheVolatile) {
+        NSString *home = NSHomeDirectory();
+        const char *prog = getprogname();
+        NSString *ident = bundleId.length > 0 ? bundleId
+                        : (prog && prog[0] ? [@"com.apple." stringByAppendingString:@(prog)] : nil);
+        if (home.length > 1 && ident.length > 0 && ![home containsString:@"/tmp"]) {
+            NSString *dir = [[[[home stringByAppendingPathComponent:@"Library"]
+                               stringByAppendingPathComponent:@"Caches"]
+                              stringByAppendingPathComponent:ident]
+                             stringByAppendingPathComponent:subName];
+            if (tryDir(dir, nullptr, NO)) return dir;
+        }
+    }''',
+        '''    const BOOL darwinCacheVolatile = darwinCache.length == 0 || [darwinCache containsString:@"/tmp/"] ||
+                                     [darwinCache hasSuffix:@"/tmp"];
+    {
+        NSString *home = NSHomeDirectory();
+        const char *prog = getprogname();
+        NSString *ident = bundleId.length > 0 ? bundleId
+                        : (prog && prog[0] ? [@"com.apple." stringByAppendingString:@(prog)] : nil);
+#if !TARGET_OS_OSX
+        const BOOL tryPersistentHome = YES;
+#else
+        const BOOL tryPersistentHome = darwinCacheVolatile;
+#endif
+        if (tryPersistentHome && ident.length > 0) {
+            if (home.length > 1 && ![home containsString:@"/tmp"] && ![home isEqualToString:@"/var/empty"]) {
+                NSString *dir = [[[[home stringByAppendingPathComponent:@"Library"]
+                                   stringByAppendingPathComponent:@"Caches"]
+                                  stringByAppendingPathComponent:ident]
+                                 stringByAppendingPathComponent:subName];
+                if (tryDir(dir, nullptr, NO)) return dir;
+            }
+#if !TARGET_OS_OSX
+            NSString *mobileDir = [[@"/private/var/mobile/Library/Caches" stringByAppendingPathComponent:ident]
+                                   stringByAppendingPathComponent:subName];
+            if (tryDir(mobileDir, nullptr, NO)) return mobileDir;
+#endif
+        }
+    }''',
+        'iOS persistent Library/Caches priority',
+    )
+    must_rep_mm(
+        '''        const uid_t euid = geteuid();
+        if ((euid == 88u || euid == 0u) &&
+            access("/private/var/tmp/NativeAdrenoMetal.cache", W_OK | X_OK) == 0) {''',
+        '''#if TARGET_OS_OSX
+        const uid_t euid = geteuid();
+        if ((euid == 88u || euid == 0u) &&
+            access("/private/var/tmp/NativeAdrenoMetal.cache", W_OK | X_OK) == 0) {''',
+        'sysWrite TARGET_OS_OSX open',
+    )
+    must_rep_mm(
+        '''                if (len > 0 && len < sizeof(sCacheDir)) {
+                    memcpy(sCacheDir, utf8, len + 1u);
+                    sCacheEnabled = YES;
+                    return;
+                }
+            }
+        }
+
+        // Prefer reboot-persistent per-user cache directories first''',
+        '''                if (len > 0 && len < sizeof(sCacheDir)) {
+                    memcpy(sCacheDir, utf8, len + 1u);
+                    sCacheEnabled = YES;
+                    return;
+                }
+            }
+        }
+#endif
+
+        // Prefer reboot-persistent per-user cache directories first''',
+        'sysWrite TARGET_OS_OSX close',
+    )
+    mm_path.write_text(mmtxt)
+    print('Applied ir3_spill 4x compaction, fast-compile guard (>2500 instrs), and persistent iOS shader cache', flush=True)
 
 
 def main():

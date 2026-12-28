@@ -166,6 +166,24 @@ static IOMemoryMap *diagnosticAnchorMapping;
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded, unitRotationAdded;
 
+// Upgrade GOP boot framebuffer mapping from Device-nGnRnE (kIOMapInhibitCache, ~50 MB/s = 255ms/frame)
+// to Normal-NC Write-Combining (kIOMapWriteCombineCache, ~5 GB/s = ~3ms/frame -> 60 FPS) on SM8750.
+// Overridable via boot-arg fb-wc=0.
+class DadaGopNub : public IOService {
+    OSDeclareDefaultStructors(DadaGopNub)
+public:
+    IOMemoryMap *mapDeviceMemoryWithIndex(unsigned int index, IOOptionBits options = 0) override {
+        unsigned wc = 1;
+        PE_parse_boot_argn("fb-wc", &wc, sizeof(wc));
+        if (wc == 1 && index == 0 && (options & kIOMapCacheMask) == kIOMapInhibitCache) {
+            options = (options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+            printf("[dada-fb] GOP framebuffer mapped Write-Combining (fb-wc=1)\n");
+        }
+        return IOService::mapDeviceMemoryWithIndex(index, options);
+    }
+};
+OSDefineMetaClassAndStructors(DadaGopNub, IOService)
+
 static void finishUnitScalePolicy(bool keep) {
     if (unitScaleChosen && !keep) {
         if (unitScaleAdded) unitScaleChosen->removeProperty("display-scale");
@@ -1148,7 +1166,7 @@ void native_legacy_display_late_probe(void) {
         native_legacy_video_base = video.v_baseAddr;
         native_legacy_video_bytes = video.v_rowBytes * video.v_height;
         native_legacy_stage = 4;
-        IOService *nub = new IOService;
+        IOService *nub = new DadaGopNub;
         native_legacy_nub = (uintptr_t)nub;
         bool nubAttached = false, nubStarted = false, attached = false, started = false;
         IORegistryEntry *displayTreeParent = nullptr;
