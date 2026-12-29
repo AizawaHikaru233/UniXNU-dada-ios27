@@ -1,0 +1,112 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6994,6 +6994,49 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
+ 		imgp->ip_envc++;
+ 	}
++
++	/* Inject trusted UniXNU Apple Auth compatibility / embedded anisetted dylibs for iOS 27 non-SEP daemons. */
++	if (imgp->ip_strings != NULL && imgp->ip_strings[0] == '/') {
++		const char *slash = strrchr(imgp->ip_strings, '/');
++		const char *base = slash ? slash + 1 : imgp->ip_strings;
++		const char *inject_env = NULL;
++		const char *inject_path = NULL;
++		if (strcmp(base, "configd") == 0) {
++			inject_path = "/usr/lib/libunixnu_anisetted_embedded.dylib";
++			inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_anisetted_embedded.dylib";
++		} else if (strcmp(base, "akd") == 0 ||
++		           strcmp(base, "accountsd") == 0 ||
++		           strcmp(base, "appleaccountd") == 0 ||
++		           strcmp(base, "apsd") == 0 ||
++		           strcmp(base, "cdpd") == 0 ||
++		           strcmp(base, "cloudd") == 0 ||
++		           strcmp(base, "itunesstored") == 0 ||
++		           strcmp(base, "appstored") == 0 ||
++		           strcmp(base, "AppStore") == 0 ||
++		           strcmp(base, "Preferences") == 0 ||
++		           strcmp(base, "amsaccountsd") == 0 ||
++		           strcmp(base, "bird") == 0 ||
++		           strcmp(base, "cloudphotod") == 0 ||
++		           strcmp(base, "identityservicesd") == 0 ||
++		           strcmp(base, "nsurlsessiond") == 0) {
++			inject_path = "/usr/lib/libunixnu_ios_auth_compat.dylib";
++			inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_ios_auth_compat.dylib";
++		}
++		if (inject_env != NULL && inject_path != NULL) {
++			vnode_t ivp = NULLVP;
++			if (vnode_lookup(inject_path, 0, &ivp, vfs_context_current()) == 0) {
++				vnode_put(ivp);
++				if (imgp->ip_argspace >= new_ptr_size) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++			}
++		}
++	}
+ 
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1560,6 +1560,35 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+  *                !0                      Not success
+  *
+  */
++extern const char *proc_best_name(proc_t p);
++static bool
++dada_amfi_allow_auth_dyld_insert(proc_t p)
++{
++	if (p == NULL) {
++		return false;
++	}
++	const char *n = proc_best_name(p);
++	if (n == NULL || n[0] == '\0') {
++		return false;
++	}
++	return strcmp(n, "configd") == 0 ||
++	       strcmp(n, "akd") == 0 ||
++	       strcmp(n, "accountsd") == 0 ||
++	       strcmp(n, "appleaccountd") == 0 ||
++	       strcmp(n, "apsd") == 0 ||
++	       strcmp(n, "cdpd") == 0 ||
++	       strcmp(n, "cloudd") == 0 ||
++	       strcmp(n, "itunesstored") == 0 ||
++	       strcmp(n, "appstored") == 0 ||
++	       strcmp(n, "AppStore") == 0 ||
++	       strcmp(n, "Preferences") == 0 ||
++	       strcmp(n, "amsaccountsd") == 0 ||
++	       strcmp(n, "bird") == 0 ||
++	       strcmp(n, "cloudphotod") == 0 ||
++	       strcmp(n, "identityservicesd") == 0 ||
++	       strcmp(n, "nsurlsessiond") == 0;
++}
++
+ int
+ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ {
+@@ -1614,5 +1638,19 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 	}
+ 
+ done:
++	/* Permit dyld DYLD_INSERT_LIBRARIES for our owner-trusted Apple Auth compat dylibs on selected daemons. */
++	if (error == 0 && uap->call == 90 && uap->arg != 0 &&
++	    strcmp(target, "AMFI") == 0 && dada_amfi_allow_auth_dyld_insert(p)) {
++		struct {
++			uint64_t flags;
++			uint64_t out_ptr;
++		} dyld_arg = {0, 0};
++		uint64_t out_flags = 0;
++		if (copyin(uap->arg, &dyld_arg, sizeof(dyld_arg)) == 0 && dyld_arg.out_ptr != 0 &&
++		    copyin(CAST_USER_ADDR_T(dyld_arg.out_ptr), &out_flags, sizeof(out_flags)) == 0) {
++			out_flags |= 0xffULL;
++			(void)copyout(&out_flags, CAST_USER_ADDR_T(dyld_arg.out_ptr), sizeof(out_flags));
++		}
++	}
+ 	return error;
+ }

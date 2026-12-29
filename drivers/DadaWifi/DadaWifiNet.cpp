@@ -92,6 +92,7 @@ struct DadaWifiNetCtx {
     int lastDriverAvail = -1;
     uint32_t lastScanDone = 0;
     uint32_t lastAssocGen = 0;
+    uint32_t lastAssocDoneGen = 0;
     uint32_t lastAssocState = 0;
     uint32_t lastAssocResult = 0;
     uint32_t ioctlCount = 0;
@@ -100,6 +101,9 @@ struct DadaWifiNetCtx {
     uint32_t rxCount = 0;
     uint32_t v4TxLog = 0;
     uint32_t v4RxLog = 0;
+    uint32_t dhcpTxLog = 0;
+    uint32_t dhcpRxLog = 0;
+    bool stagedReported = false;
     char diagLog[4096] = {};
     uint32_t diagPos = 0;
 };
@@ -156,9 +160,11 @@ static void postApple80211Event(uint32_t eventCode, const LinkEvent &link = {}) 
     uint32_t payloadLen = 0;
     if (eventCode == kEvAssocDone) {
         // iOS 27 (24A446) IO80211 async ASSOC_DONE payload: 540 bytes, result at +0x214 (0=ok), valid=1 at +0x218.
-        const uint32_t ok = (gNet.state->association.authorized) ? 0u : 1u;
+        // Report -3924 (APPLE80211_ERR_AUTH_FAIL / wrong password) on 4-way/auth failure and -3905 on timeout.
+        const int32_t res = gNet.state->association.authorized ? 0
+                          : (gNet.state->association.result == 9u ? -3905 : -3924);
         const uint32_t valid = 1u;
-        memcpy(assocDoneBuf + 0x214, &ok, sizeof(ok));
+        memcpy(assocDoneBuf + 0x214, &res, sizeof(res));
         memcpy(assocDoneBuf + 0x218, &valid, sizeof(valid));
         payloadPtr = assocDoneBuf;
         payloadLen = sizeof(assocDoneBuf);
@@ -311,18 +317,36 @@ static void syncAssociation(bool notify) {
         le.rssi = next.rssi;
         le.noise = uint16_t(next.noise);
         le.involuntary = raw.user_stop ? 0 : 1;
-        const auto events = associationEvents(old, next, raw.user_stop);
-        netDiagLog("assoc gen=%u st=%u ass=%u auth=%u res=%u ev=%u",
+        // Complete explicit iOS joins ONLY once per generation: after WPA2 port authorization
+        // succeeds, or after the join definitively fails/times out (never prematurely at st=3).
+        const bool newlyAuthorized = next.authorized && (!old.authorized || old.generation != next.generation);
+        const bool joinFailed = !next.authorized && next.generation != 0 && next.result >= 2u && !raw.user_stop;
+        const bool emitAssocDone = (next.generation != 0 && next.generation != gNet.lastAssocDoneGen) &&
+                                   (newlyAuthorized || joinFailed);
+        const bool linkDown = (old.authorized && !next.authorized) || joinFailed;
+        if (emitAssocDone) gNet.lastAssocDoneGen = next.generation;
+        netDiagLog("assoc gen=%u st=%u ass=%u auth=%u res=%u done=%u dn=%u",
                    next.generation, next.state, next.associated ? 1u : 0u,
-                   next.authorized ? 1u : 0u, next.result, events.count);
-        for (unsigned i = 0; i < events.count; ++i) {
-            postApple80211Event(events.codes[i], le);
+                   next.authorized ? 1u : 0u, next.result, emitAssocDone ? 1u : 0u, linkDown ? 1u : 0u);
+        if (emitAssocDone) postApple80211Event(kEvAssocDone, le);
+        if (newlyAuthorized || linkDown) {
+            postApple80211Event(kEvLinkChanged, le);
+            postApple80211Event(kEvSsidChanged, le);
+            postApple80211Event(kEvBssidChanged, le);
         }
     }
 }
 
 static void pollTimer(thread_call_param_t, thread_call_param_t) {
     if (!gNet.ifp || !gNet.state) return;
+    if (!gNet.stagedReported && gNet.ifaceSvc && (native_staged_union_stage != 0 || native_staged_apps_stage != 0)) {
+        gNet.stagedReported = true;
+        char stbuf[128];
+        snprintf(stbuf, sizeof(stbuf), "apps=%d(f=%d,e=%d) union=%d/%d ls=%d",
+                 native_staged_apps_stage, native_staged_apps_files, native_staged_apps_error,
+                 native_staged_union_stage, native_staged_union_status, native_ls_store_status);
+        gNet.ifaceSvc->setProperty("dada-staged-apps", stbuf);
+    }
     const int avail = sm8750_wifi_assoc_radio_usable() ? 1 : 0;
     if (avail != gNet.lastDriverAvail) {
         gNet.lastDriverAvail = avail;
@@ -374,7 +398,13 @@ static void wifiNetInput(void *, const uint8_t *frame, uint32_t length, uint32_t
     if (ifnet_input(gNet.ifp, m, &st) == 0) {
         const uint32_t rx = ++gNet.rxCount;
         const uint16_t eth = (uint16_t(frame[12]) << 8) | frame[13];
-        if (rx == 1u || rx == 10u || (eth == 0x0800u && gNet.v4RxLog < 6u)) {
+        const bool isDhcp = (eth == 0x0800u && length >= 42u && frame[23] == 17u &&
+                             ((uint16_t(frame[36]) << 8) | frame[37]) == 68u);
+        if (isDhcp && gNet.dhcpRxLog < 6u) {
+            ++gNet.dhcpRxLog;
+            netDiagLog("DHCP-RX #%u len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x",
+                       rx, length, frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]);
+        } else if (rx == 1u || rx == 10u || (eth == 0x0800u && gNet.v4RxLog < 4u)) {
             if (eth == 0x0800u) ++gNet.v4RxLog;
             netDiagLog("rx #%u len=%u eth=0x%04x dst=%02x:%02x:%02x:%02x:%02x:%02x",
                        rx, length, eth, frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]);
@@ -410,15 +440,24 @@ static errno_t wifiIfOutput(ifnet_t ifp, mbuf_t m) {
         mbuf_freem(m);
         return gNet.linkUp ? EMSGSIZE : ENETDOWN;
     }
-    uint8_t eh[14] = {};
-    (void)mbuf_copydata(m, 0, 14, eh);
+    uint8_t eh[42] = {};
+    const size_t copyHdr = len < sizeof(eh) ? len : sizeof(eh);
+    (void)mbuf_copydata(m, 0, copyHdr, eh);
     const uint16_t eth = (uint16_t(eh[12]) << 8) | eh[13];
+    const bool isDhcp = (eth == 0x0800u && len >= 42u && eh[23] == 17u &&
+                         ((uint16_t(eh[36]) << 8) | eh[37]) == 67u);
     bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
     const int err = sm8750_wifi_net_send_mbuf(&gNet, m, uint32_t(len), 0, 0);
     mbuf_freem(m);
+    if (isDhcp && gNet.dhcpTxLog < 6u) {
+        ++gNet.dhcpTxLog;
+        netDiagLog("DHCP-TX len=%u err=%d dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x",
+                   uint32_t(len), err, eh[0], eh[1], eh[2], eh[3], eh[4], eh[5],
+                   eh[6], eh[7], eh[8], eh[9], eh[10], eh[11]);
+    }
     if (err == 0) {
         const uint32_t tx = ++gNet.txCount;
-        if (tx == 1u || tx == 10u || (eth == 0x0800u && gNet.v4TxLog < 6u)) {
+        if (!isDhcp && (tx == 1u || tx == 10u || (eth == 0x0800u && gNet.v4TxLog < 4u))) {
             if (eth == 0x0800u) ++gNet.v4TxLog;
             netDiagLog("tx #%u len=%u eth=0x%04x src=%02x:%02x:%02x:%02x:%02x:%02x",
                        tx, uint32_t(len), eth, eh[6], eh[7], eh[8], eh[9], eh[10], eh[11]);

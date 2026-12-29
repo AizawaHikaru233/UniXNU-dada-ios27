@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9015,6 +9015,135 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -9015,6 +9015,133 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -63,7 +63,65 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +{
 +	vfs_context_t ctx = vfs_context_current();
 +	vnode_t vp = NULLVP;
-+	/* Expose gpu.addon lib/ and bin/ (apple-auth-compat: libunixnu_ios_auth_compat.dylib & unixnu-anisetted). */
++	uint32_t enabled = 0;
++	if (PE_parse_boot_argn("staged-apps", &enabled, sizeof(enabled)) && enabled == 1) {
++		int error = vnode_lookup("/private/var/staged_system_apps", 0, &vp, ctx);
++		if (error) {
++			native_staged_union_stage = -1;
++			native_staged_union_status = error;
++		} else {
++			vnode_put(vp);
++			native_staged_union_stage = 1;
++			/* Mount /Applications FIRST so its bindfs fsid stays stable across addon changes. */
++			error = native_cryptex_os_bind(p, scratch, "/private/var/staged_system_apps", "/Applications", MNT_UNION);
++			native_staged_union_status = error;
++			if (!error) {
++				native_staged_union_stage = 5;
++				static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-staged-3";
++				if (vnode_lookup(marker, 0, &vp, ctx) == 0) {
++					vnode_put(vp);
++				} else {
++					int total_removed = 0;
++					static const char base[] = "/private/var/mobile/Containers/Data/InternalDaemon";
++					if (vnode_lookup(base, 0, &vp, ctx) == 0) {
++						char *buffer = kalloc_data(4096, Z_WAITOK);
++						uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++						int eof = 0;
++						char caches[256];
++						while (uio && !eof) {
++							uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++							uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
++							int entries = 0;
++							if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
++								break;
++							}
++							const size_t used = 4096 - (size_t)uio_resid(uio);
++							if (!used) {
++								break;
++							}
++							for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++								const struct dirent *entry = (const struct dirent *)(buffer + at);
++								if (!entry->d_reclen) {
++									break;
++								}
++								if (entry->d_namlen >= 32 && entry->d_namlen < 64 && entry->d_name[0] != '.') {
++									snprintf(caches, sizeof(caches), "%s/%.*s/Library/Caches", base, (int)entry->d_namlen, entry->d_name);
++									total_removed += native_ls_drop_in_dir(p, scratch, caches, ctx);
++								}
++								at += entry->d_reclen;
++							}
++						}
++						if (uio) uio_free(uio);
++						if (buffer) kfree_data(buffer, 4096);
++						vnode_put(vp);
++					}
++					native_ls_store_status = total_removed;
++					(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++				}
++			}
++		}
++	}
++	/* Expose gpu.addon lib/ and bin/ AFTER /Applications so /Applications' bindfs fsid never shifts. */
 +	if (vnode_lookup("/private/var/ngpu/lib", 0, &vp, ctx) == 0) {
 +		vnode_put(vp);
 +		(void)native_cryptex_os_bind(p, scratch, "/private/var/ngpu/lib", "/usr/lib", MNT_UNION);
@@ -72,66 +130,6 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		vnode_put(vp);
 +		(void)native_cryptex_os_bind(p, scratch, "/private/var/ngpu/bin", "/usr/libexec", MNT_UNION);
 +	}
-+	uint32_t enabled = 0;
-+	if (!PE_parse_boot_argn("staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
-+		return;
-+	}
-+	int error = vnode_lookup("/private/var/staged_system_apps", 0, &vp, ctx);
-+	if (error) {
-+		native_staged_union_stage = -1;
-+		native_staged_union_status = error;
-+		return;
-+	}
-+	vnode_put(vp);
-+	native_staged_union_stage = 1;
-+	error = native_cryptex_os_bind(p, scratch, "/private/var/staged_system_apps", "/Applications", MNT_UNION);
-+	native_staged_union_status = error;
-+	if (error) {
-+		return;
-+	}
-+	native_staged_union_stage = 5;
-+	/* Scan InternalDaemon containers to drop any stale LaunchServices DB once (no hardcoded UUID). */
-+	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-staged-2";
-+	if (!vnode_lookup(marker, 0, &vp, ctx)) {
-+		vnode_put(vp);
-+		return;
-+	}
-+	int total_removed = 0;
-+	static const char base[] = "/private/var/mobile/Containers/Data/InternalDaemon";
-+	if (vnode_lookup(base, 0, &vp, ctx) == 0) {
-+		char *buffer = kalloc_data(4096, Z_WAITOK);
-+		uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
-+		int eof = 0;
-+		char caches[256];
-+		while (uio && !eof) {
-+			uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
-+			uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
-+			int entries = 0;
-+			if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
-+				break;
-+			}
-+			const size_t used = 4096 - (size_t)uio_resid(uio);
-+			if (!used) {
-+				break;
-+			}
-+			for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
-+				const struct dirent *entry = (const struct dirent *)(buffer + at);
-+				if (!entry->d_reclen) {
-+					break;
-+				}
-+				if (entry->d_namlen >= 32 && entry->d_namlen < 64 && entry->d_name[0] != '.') {
-+					snprintf(caches, sizeof(caches), "%s/%.*s/Library/Caches", base, (int)entry->d_namlen, entry->d_name);
-+					total_removed += native_ls_drop_in_dir(p, scratch, caches, ctx);
-+				}
-+				at += entry->d_reclen;
-+			}
-+		}
-+		if (uio) uio_free(uio);
-+		if (buffer) kfree_data(buffer, 4096);
-+		vnode_put(vp);
-+	}
-+	native_ls_store_status = total_removed;
-+	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
 +}
 +
  static int

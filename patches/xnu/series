@@ -11,3 +11,4 @@ fuxi-vmm-present-proc-filter.patch
 fuxi-window-memory-excluded-ranges.patch
 dada-adreno-mig-map-memory-grant.patch
 dada-staged-apps-union.patch
+dada-apple-auth-inject.patch

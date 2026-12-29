@@ -804,6 +804,13 @@ extern "C" void dada_dwc3_publish(void) {
     } while (false);
 }
 
+extern "C" bool dada_usb_is_plugged(void) {
+    if (!gGlobals.va) return false;
+    const uint32_t dsts = gGlobals.va[0x70c / 4];
+    const uint32_t lnkst = (dsts >> 18) & 0xfu;
+    return lnkst <= 3u; // U0..U3 active USB link
+}
+
 extern "C" size_t dada_usb_snap_line(char *out, size_t cap) {
     if (!out || !cap) return 0;
     if (gGlobals.va) {
