@@ -97,6 +97,7 @@ struct DadaWifiNetCtx {
     uint32_t lastAssocDoneGen = 0;
     uint32_t lastAssocState = 0;
     uint32_t lastAssocResult = 0;
+    int32_t lastValidRssi = -55;
     uint32_t ioctlCount = 0;
     uint32_t otherIoctlCount = 0;
     uint32_t txCount = 0;
@@ -280,8 +281,11 @@ static void syncAssociation(bool notify) {
     memcpy(next.bssid, raw.bssid, sizeof(next.bssid));
     next.channel = raw.channel;
     next.frequency = raw.frequency_mhz;
-    next.rssi = raw.rssi_dbm;
-    next.noise = raw.noise_dbm;
+    if (raw.rssi_dbm < -5 && raw.rssi_dbm > -110) {
+        gNet.lastValidRssi = raw.rssi_dbm;
+    }
+    next.rssi = next.associated ? ((raw.rssi_dbm < -5 && raw.rssi_dbm > -110) ? raw.rssi_dbm : gNet.lastValidRssi) : 0;
+    next.noise = raw.noise_dbm ? raw.noise_dbm : -95;
     next.rate = raw.rate_mbps;
     next.authType = raw.auth_type;
     next.cipher = raw.cipher;

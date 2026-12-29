@@ -1,46 +1,49 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6994,6 +6994,78 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6994,6 +6994,81 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
  		imgp->ip_envc++;
  	}
 +
-+	/* Inject trusted UniXNU Apple Auth compatibility / embedded anisetted dylibs for iOS 27 non-SEP daemons. */
++	/* Inject official UniXNU/AppleAuthStore compat dylib (48 daemons) + anisetted launcher into UserEventAgent. */
 +	extern volatile int dada_auth_inject_ok;
 +	extern volatile int dada_auth_inject_err;
 +	extern volatile int dada_auth_inject_last_err;
 +	extern char dada_auth_inject_procs[128];
 +	if (imgp->ip_vp != NULL && imgp->ip_vp->v_name != NULL && imgp->ip_vp->v_name[0] != '\0') {
++		static const char *const kStoreCompatNames[] = {
++			"mobileactivationd", "akd", "accountsd", "appleaccountd", "Preferences",
++			"Family", "Setup", "PurpleBuddy", "ind", "familycircled",
++			"cdpd", "cloudd", "bird", "cloudphotod", "photolibraryd",
++			"dataaccessd", "calaccessd", "com.apple.sbd", "ProtectedCloudKeySyncing", "ckdiscretionaryd",
++			"fileproviderd", "identityservicesd", "apsd",
++			"AppStore", "appstored", "itunesstored", "amsaccountsd", "amsengagementd",
++			"storekitd", "jetpackassetd", "itunescloudd", "MobileStore", "Music",
++			"Podcasts", "Weather", "weatherd", "WeatherWidget", "Stocks",
++			"StocksWidget", "installd", "installcoordinationd", "amsondevicestoraged", "adprivacyd",
++			"promotedcontentd", "absd", "passd", "nehelper", "Passwords",
++		};
 +		const char *base = imgp->ip_vp->v_name;
 +		const char *inject_env = NULL;
 +		const char *inject_path = NULL;
 +		const char *alt_env = NULL;
 +		const char *alt_path = NULL;
-+		if (strcmp(base, "configd") == 0) {
-+			inject_path = "/usr/lib/libunixnu_anisetted_embedded.dylib";
-+			inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_anisetted_embedded.dylib";
-+			alt_path = "/private/var/ngpu/lib/libunixnu_anisetted_embedded.dylib";
-+			alt_env = "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libunixnu_anisetted_embedded.dylib";
-+		} else if (strcmp(base, "akd") == 0 ||
-+		           strcmp(base, "accountsd") == 0 ||
-+		           strcmp(base, "appleaccountd") == 0 ||
-+		           strcmp(base, "apsd") == 0 ||
-+		           strcmp(base, "cdpd") == 0 ||
-+		           strcmp(base, "cloudd") == 0 ||
-+		           strcmp(base, "itunesstored") == 0 ||
-+		           strcmp(base, "appstored") == 0 ||
-+		           strcmp(base, "AppStore") == 0 ||
-+		           strcmp(base, "Preferences") == 0 ||
-+		           strcmp(base, "amsaccountsd") == 0 ||
-+		           strcmp(base, "bird") == 0 ||
-+		           strcmp(base, "cloudphotod") == 0 ||
-+		           strcmp(base, "identityservicesd") == 0 ||
-+		           strcmp(base, "nsurlsessiond") == 0) {
-+			inject_path = "/usr/lib/libunixnu_ios_auth_compat.dylib";
-+			inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_ios_auth_compat.dylib";
-+			alt_path = "/private/var/ngpu/lib/libunixnu_ios_auth_compat.dylib";
-+			alt_env = "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libunixnu_ios_auth_compat.dylib";
++		if (strcmp(base, "xpcproxy") == 0) {
++			inject_path = "/usr/lib/libunixnu_anisetted_launcher.dylib";
++			inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_anisetted_launcher.dylib";
++			alt_path = "/private/var/ngpu/lib/libunixnu_anisetted_launcher.dylib";
++			alt_env = "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libunixnu_anisetted_launcher.dylib";
++		} else {
++			for (size_t i = 0; i < sizeof(kStoreCompatNames) / sizeof(kStoreCompatNames[0]); ++i) {
++				if (strcmp(base, kStoreCompatNames[i]) == 0) {
++					inject_path = "/usr/lib/libunixnu_apple_auth_store.dylib";
++					inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_apple_auth_store.dylib";
++					alt_path = "/private/var/ngpu/lib/libunixnu_apple_auth_store.dylib";
++					alt_env = "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libunixnu_apple_auth_store.dylib";
++					break;
++				}
++			}
 +		}
 +		if (inject_env != NULL && inject_path != NULL) {
 +			vnode_t ivp = NULLVP;
@@ -83,7 +86,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 diff --git a/security/mac_base.c b/security/mac_base.c
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1560,6 +1560,40 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+@@ -1560,6 +1560,43 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
   *                !0                      Not success
   *
   */
@@ -96,6 +99,19 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +static bool
 +dada_amfi_allow_auth_dyld_insert(proc_t p)
 +{
++	static const char *const kAllowNames[] = {
++		"xpcproxy",
++		"mobileactivationd", "akd", "accountsd", "appleaccountd", "Preferences",
++		"Family", "Setup", "PurpleBuddy", "ind", "familycircled",
++		"cdpd", "cloudd", "bird", "cloudphotod", "photolibraryd",
++		"dataaccessd", "calaccessd", "com.apple.sbd", "ProtectedCloudKeySyncing", "ckdiscretionaryd",
++		"fileproviderd", "identityservicesd", "apsd",
++		"AppStore", "appstored", "itunesstored", "amsaccountsd", "amsengagementd",
++		"storekitd", "jetpackassetd", "itunescloudd", "MobileStore", "Music",
++		"Podcasts", "Weather", "weatherd", "WeatherWidget", "Stocks",
++		"StocksWidget", "installd", "installcoordinationd", "amsondevicestoraged", "adprivacyd",
++		"promotedcontentd", "absd", "passd", "nehelper", "Passwords",
++	};
 +	if (p == NULL) {
 +		return false;
 +	}
@@ -103,32 +119,22 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +	if (n == NULL || n[0] == '\0') {
 +		return false;
 +	}
-+	return strcmp(n, "configd") == 0 ||
-+	       strcmp(n, "akd") == 0 ||
-+	       strcmp(n, "accountsd") == 0 ||
-+	       strcmp(n, "appleaccountd") == 0 ||
-+	       strcmp(n, "apsd") == 0 ||
-+	       strcmp(n, "cdpd") == 0 ||
-+	       strcmp(n, "cloudd") == 0 ||
-+	       strcmp(n, "itunesstored") == 0 ||
-+	       strcmp(n, "appstored") == 0 ||
-+	       strcmp(n, "AppStore") == 0 ||
-+	       strcmp(n, "Preferences") == 0 ||
-+	       strcmp(n, "amsaccountsd") == 0 ||
-+	       strcmp(n, "bird") == 0 ||
-+	       strcmp(n, "cloudphotod") == 0 ||
-+	       strcmp(n, "identityservicesd") == 0 ||
-+	       strcmp(n, "nsurlsessiond") == 0;
++	for (size_t i = 0; i < sizeof(kAllowNames) / sizeof(kAllowNames[0]); ++i) {
++		if (strcmp(n, kAllowNames[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
 +}
 +
  int
  __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  {
-@@ -1614,5 +1643,21 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1614,5 +1651,21 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
-+	/* Permit dyld DYLD_INSERT_LIBRARIES for our owner-trusted Apple Auth compat dylibs on selected daemons. */
++	/* Permit dyld DYLD_INSERT_LIBRARIES for our owner-trusted AppleAuthStore compat dylibs on selected daemons. */
 +	if (error == 0 && uap->call == 90 && uap->arg != 0 &&
 +	    strcmp(target, "AMFI") == 0 && dada_amfi_allow_auth_dyld_insert(p)) {
 +		struct {
@@ -138,7 +144,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +		uint64_t out_flags = 0;
 +		if (copyin(uap->arg, &dyld_arg, sizeof(dyld_arg)) == 0 && dyld_arg.out_ptr != 0 &&
 +		    copyin(CAST_USER_ADDR_T(dyld_arg.out_ptr), &out_flags, sizeof(out_flags)) == 0) {
-+			uint64_t new_flags = out_flags | 0xffULL;
++			uint64_t new_flags = out_flags | 0x3ffULL;
 +			(void)copyout(&new_flags, CAST_USER_ADDR_T(dyld_arg.out_ptr), sizeof(new_flags));
 +			dada_auth_amfi90_ok++;
 +			printf("[dada-amfi90] %s 0x%llx->0x%llx\n", proc_best_name(p), (unsigned long long)out_flags, (unsigned long long)new_flags);
