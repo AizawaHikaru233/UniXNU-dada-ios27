@@ -1163,6 +1163,22 @@ static void fuxiDisplayDiagThread(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
+static IOMemoryMap *g_fb_snap_map = nullptr;
+static uint32_t g_fb_snap_w = 0, g_fb_snap_h = 0, g_fb_snap_stride = 0;
+
+extern "C" int native_legacy_fb_snapshot_info(uintptr_t *virt_out, uint32_t *w_out,
+                                              uint32_t *h_out, uint32_t *stride_out) {
+    if (!g_fb_snap_map || !g_fb_snap_w || !g_fb_snap_h || !g_fb_snap_stride) return ENODEV;
+    native_legacy_direct_snapshot();
+    uintptr_t v = (uintptr_t)g_fb_snap_map->getVirtualAddress();
+    if (!v) return ENODEV;
+    *virt_out = v;
+    *w_out = g_fb_snap_w;
+    *h_out = g_fb_snap_h;
+    *stride_out = g_fb_snap_stride;
+    return 0;
+}
+
 void native_legacy_display_late_probe(void) {
     // First: register SoftwareAES (IOAESAccelerator), IONetworkStack, PMK8550 RTC, and DPU 9.0 locked-120Hz backend.
     sheng_software_aes_probe();
@@ -1209,6 +1225,14 @@ void native_legacy_display_late_probe(void) {
         bool dtAttached = false;
         IOService *parent = IOService::getResourceService();
         IODeviceMemory *memory = IODeviceMemory::withRange(video.v_baseAddr, video.v_rowBytes * video.v_height);
+        if (memory && !g_fb_snap_map) {
+            g_fb_snap_map = memory->map();
+            if (g_fb_snap_map) {
+                g_fb_snap_w = (uint32_t)video.v_width;
+                g_fb_snap_h = (uint32_t)video.v_height;
+                g_fb_snap_stride = (uint32_t)video.v_rowBytes;
+            }
+        }
         OSArray *ranges = OSArray::withCapacity(1);
         if (nub && memory && ranges && parent && nub->init()) {
             ranges->setObject(memory);

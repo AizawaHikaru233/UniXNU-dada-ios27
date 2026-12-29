@@ -21,6 +21,11 @@ extern int boot_reset_bootloader(char *text, unsigned cap) __attribute__((weak_i
 extern int boot_reset_mark_bootloader(char *text, unsigned cap) __attribute__((weak_import));
 /* TMP_CAMDBG */
 extern int qcom_camera_dbg_cmd(const char *cmd, char *out, uint32_t cap) __attribute__((weak_import));
+extern int native_legacy_fb_snapshot_info(uintptr_t *virt_out, uint32_t *w_out,
+                                          uint32_t *h_out, uint32_t *stride_out) __attribute__((weak_import));
+extern int native_legacy_direct_copy_bgra(uint32_t *w_out, uint32_t *h_out, uint32_t *stride_out,
+                                          int (*row_cb)(void *ctx, const void *row, uint32_t bytes),
+                                          void *ctx) __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
     if (!req->newptr) return 0;
@@ -240,3 +245,81 @@ static const char d_fuxi_cam_dbg[] BDE_DC =
 SYSCTL_PROC(_hw, OID_AUTO, fuxi_cam_dbg,
             CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             unixnu_fuxi_cam_dbg, "A", d_fuxi_cam_dbg);
+
+struct fb_snap_cb_ctx {
+    struct sysctl_req *req;
+    bool hdr_sent;
+    uint32_t w, h, stride;
+};
+
+static int fb_snap_row_cb(void *vctx, const void *row, uint32_t bytes) {
+    struct fb_snap_cb_ctx *c = (struct fb_snap_cb_ctx *)vctx;
+    if (!c->hdr_sent) {
+        uint32_t hdr[3] = { c->w, c->h, c->stride };
+        int err = SYSCTL_OUT(c->req, hdr, sizeof(hdr));
+        if (err) return err;
+        c->hdr_sent = true;
+    }
+    return SYSCTL_OUT(c->req, row, bytes);
+}
+
+static int unixnu_fb_snapshot SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (&native_legacy_direct_copy_bgra) {
+        uint32_t w = 0, h = 0, stride = 0;
+        if (!req->oldptr) {
+            int rc = native_legacy_direct_copy_bgra(&w, &h, &stride, NULL, NULL);
+            if (rc == 0 && w > 0 && h > 0) {
+                req->oldidx = 12u + (size_t)stride * h;
+                return 0;
+            }
+        } else {
+            struct fb_snap_cb_ctx ctx = { req, false, 0, 0, 0 };
+            int rc = native_legacy_direct_copy_bgra(&ctx.w, &ctx.h, &ctx.stride, NULL, NULL);
+            if (rc == 0 && ctx.w > 0 && ctx.h > 0) {
+                const size_t total = 12u + (size_t)ctx.stride * ctx.h;
+                if (req->oldlen < total) return ENOMEM;
+                return native_legacy_direct_copy_bgra(&ctx.w, &ctx.h, &ctx.stride, fb_snap_row_cb, &ctx);
+            }
+        }
+    }
+    if (!&native_legacy_fb_snapshot_info) return ENOTSUP;
+    uintptr_t virt = 0;
+    uint32_t w = 0, h = 0, stride = 0;
+    const int rc = native_legacy_fb_snapshot_info(&virt, &w, &h, &stride);
+    if (rc) return rc;
+    const uint32_t out_w = (w > 900u) ? (w / 2u) : w;
+    const uint32_t out_h = (w > 900u) ? (h / 2u) : h;
+    const uint32_t out_stride = out_w * 4u;
+    const size_t total = 12u + (size_t)out_stride * out_h;
+    if (!req->oldptr) {
+        req->oldidx = total;
+        return 0;
+    }
+    if (req->oldlen < total) return ENOMEM;
+    uint32_t hdr[3] = { out_w, out_h, out_stride };
+    int err = SYSCTL_OUT(req, hdr, sizeof(hdr));
+    if (err) return err;
+    static uint32_t rowbuf[1024];
+    if (out_w > 1024u) return EINVAL;
+    const uint8_t *base = (const uint8_t *)virt;
+    const uint32_t step = (w > 900u) ? 2u : 1u;
+    for (uint32_t y = 0; y < out_h; ++y) {
+        const uint32_t *src = (const uint32_t *)(base + (size_t)(y * step) * stride);
+        if (step == 1u) {
+            err = SYSCTL_OUT(req, src, out_stride);
+        } else {
+            for (uint32_t x = 0; x < out_w; ++x) rowbuf[x] = src[x * 2u];
+            err = SYSCTL_OUT(req, rowbuf, out_stride);
+        }
+        if (err) return err;
+    }
+    return 0;
+}
+
+static const char d_fb_snapshot[] BDE_DC =
+    "Read live downsampled BGRA display scanout snapshot (root only)";
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_fb_snapshot,
+            CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_fb_snapshot, "S", d_fb_snapshot);
