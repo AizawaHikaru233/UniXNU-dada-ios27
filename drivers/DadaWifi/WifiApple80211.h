@@ -962,8 +962,11 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   // credential because macOS eapolclient owns EAP and delivers the MSK later.
   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
-  const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40 || flags == 0x0400;
-  const bool saeFlags = flags == 0x1000;
+  constexpr uint32_t kWpa2BitMask = 0x02u | 0x08u | 0x10u | 0x40u | 0x0400u;
+  // Accept single or combined WPA/WPA2-Personal bitmasks (e.g. 0x0a = WPA_PSK|WPA2_PSK, 0x408, or
+  // 0x1008 WPA2/WPA3 transition — downgrade transition to WPA2-PSK since SAE is disabled in caps).
+  const bool saeFlags = (flags == 0x1000u);
+  const bool wpa2Flags = ((flags & kWpa2BitMask) != 0u) && ((flags & ~(kWpa2BitMask | 0x1000u)) == 0u);
   const bool enterprise = (flags == 0x0004 || flags == 0x0800) && network->key_length == 0 && network->key_cipher == 0;
   if (selector != 1 || (network->key_length ? (!wpa2Flags && !saeFlags) : (flags != 0 && !enterprise))) {
     associateProblem(a, kAssociateProblemAuth, layout);
@@ -1395,9 +1398,15 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
   case kRsnIe:
     a.error = s.association.associated ? kErrUnsupported : kErrNotAssociated;
     return a;
-  case kAssociateResult:
-    a.error = value(rq, io, s.association.result, a);
+  case kAssociateResult: {
+    // iOS 27 wifid expects APPLE80211_RESULT_SUCCESS == 0 when authorized; Sm8750Wifi's internal
+    // associate_result uses 1=authorized, 2=failed, 9=timeout, 0=pending.
+    const uint32_t res = s.association.authorized ? 0u
+                       : (s.association.result == 9u ? uint32_t(-3905)
+                       : (s.association.result >= 2u ? uint32_t(-3924) : 0u));
+    a.error = value(rq, io, res, a);
     return a;
+  }
   case kVirtualIfRole:   // an answer may make airportd take the interface for a virtual one: refused unless kAcceptVirtualRole
     if (s.accept & kAcceptVirtualRole) {
       a.accepted = true;

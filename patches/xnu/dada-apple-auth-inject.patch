@@ -1,20 +1,27 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6994,6 +6994,49 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6994,6 +6994,78 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
  		imgp->ip_envc++;
  	}
 +
 +	/* Inject trusted UniXNU Apple Auth compatibility / embedded anisetted dylibs for iOS 27 non-SEP daemons. */
-+	if (imgp->ip_strings != NULL && imgp->ip_strings[0] == '/') {
-+		const char *slash = strrchr(imgp->ip_strings, '/');
-+		const char *base = slash ? slash + 1 : imgp->ip_strings;
++	extern volatile int dada_auth_inject_ok;
++	extern volatile int dada_auth_inject_err;
++	extern volatile int dada_auth_inject_last_err;
++	extern char dada_auth_inject_procs[128];
++	if (imgp->ip_vp != NULL && imgp->ip_vp->v_name != NULL && imgp->ip_vp->v_name[0] != '\0') {
++		const char *base = imgp->ip_vp->v_name;
 +		const char *inject_env = NULL;
 +		const char *inject_path = NULL;
++		const char *alt_env = NULL;
++		const char *alt_path = NULL;
 +		if (strcmp(base, "configd") == 0) {
 +			inject_path = "/usr/lib/libunixnu_anisetted_embedded.dylib";
 +			inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_anisetted_embedded.dylib";
++			alt_path = "/private/var/ngpu/lib/libunixnu_anisetted_embedded.dylib";
++			alt_env = "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libunixnu_anisetted_embedded.dylib";
 +		} else if (strcmp(base, "akd") == 0 ||
 +		           strcmp(base, "accountsd") == 0 ||
 +		           strcmp(base, "appleaccountd") == 0 ||
@@ -32,19 +39,41 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		           strcmp(base, "nsurlsessiond") == 0) {
 +			inject_path = "/usr/lib/libunixnu_ios_auth_compat.dylib";
 +			inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_ios_auth_compat.dylib";
++			alt_path = "/private/var/ngpu/lib/libunixnu_ios_auth_compat.dylib";
++			alt_env = "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libunixnu_ios_auth_compat.dylib";
 +		}
 +		if (inject_env != NULL && inject_path != NULL) {
 +			vnode_t ivp = NULLVP;
-+			if (vnode_lookup(inject_path, 0, &ivp, vfs_context_current()) == 0) {
++			const char *use_env = inject_env;
++			const char *use_path = inject_path;
++			int lerr = vnode_lookup(inject_path, 0, &ivp, vfs_context_current());
++			if (lerr != 0 && alt_path != NULL) {
++				lerr = vnode_lookup(alt_path, 0, &ivp, vfs_context_current());
++				if (lerr == 0) {
++					use_env = alt_env;
++					use_path = alt_path;
++				}
++			}
++			if (lerr == 0) {
 +				vnode_put(ivp);
 +				if (imgp->ip_argspace >= new_ptr_size) {
-+					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(use_env), UIO_SYSSPACE, TRUE);
 +					if (error) {
 +						goto bad;
 +					}
 +					imgp->ip_argspace -= new_ptr_size;
 +					imgp->ip_envc++;
++					dada_auth_inject_ok++;
++					size_t cur = strlen(dada_auth_inject_procs);
++					if (cur + strlen(base) + 2 < sizeof(dada_auth_inject_procs)) {
++						snprintf(dada_auth_inject_procs + cur, sizeof(dada_auth_inject_procs) - cur, "%s%s", cur ? "," : "", base);
++					}
++					printf("[dada-auth-inject] %s -> %s\n", base, use_path);
 +				}
++			} else {
++				dada_auth_inject_err++;
++				dada_auth_inject_last_err = lerr;
++				printf("[dada-auth-inject] %s lookup %s err=%d\n", base, inject_path, lerr);
 +			}
 +		}
 +	}
@@ -54,10 +83,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 diff --git a/security/mac_base.c b/security/mac_base.c
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1560,6 +1560,35 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+@@ -1560,6 +1560,40 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
   *                !0                      Not success
   *
   */
++volatile int dada_auth_inject_ok = 0;
++volatile int dada_auth_inject_err = 0;
++volatile int dada_auth_inject_last_err = 0;
++volatile int dada_auth_amfi90_ok = 0;
++char dada_auth_inject_procs[128] = "";
 +extern const char *proc_best_name(proc_t p);
 +static bool
 +dada_amfi_allow_auth_dyld_insert(proc_t p)
@@ -90,7 +124,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
  int
  __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  {
-@@ -1614,5 +1638,19 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1614,5 +1643,21 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
@@ -104,8 +138,10 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +		uint64_t out_flags = 0;
 +		if (copyin(uap->arg, &dyld_arg, sizeof(dyld_arg)) == 0 && dyld_arg.out_ptr != 0 &&
 +		    copyin(CAST_USER_ADDR_T(dyld_arg.out_ptr), &out_flags, sizeof(out_flags)) == 0) {
-+			out_flags |= 0xffULL;
-+			(void)copyout(&out_flags, CAST_USER_ADDR_T(dyld_arg.out_ptr), sizeof(out_flags));
++			uint64_t new_flags = out_flags | 0xffULL;
++			(void)copyout(&new_flags, CAST_USER_ADDR_T(dyld_arg.out_ptr), sizeof(new_flags));
++			dada_auth_amfi90_ok++;
++			printf("[dada-amfi90] %s 0x%llx->0x%llx\n", proc_best_name(p), (unsigned long long)out_flags, (unsigned long long)new_flags);
 +		}
 +	}
  	return error;

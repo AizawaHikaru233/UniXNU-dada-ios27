@@ -260,6 +260,7 @@ struct Wpa2State {
     bool pmkReady = false;
 
     uint32_t generation = 0;
+    uint8_t groupCipher = 4; // 4 = CCMP-128, 2 = TKIP
     uint8_t own[6] = {};
     uint8_t bssid[6] = {};
     uint8_t staRsne[64] = {};
@@ -317,7 +318,7 @@ static void sendEapolTx(uint32_t gen, uint32_t seq, const uint8_t *pdu, uint16_t
 }
 
 static void sendKey(uint32_t gen, uint32_t seq, uint8_t pairwise, uint8_t index,
-                    const uint8_t *key, uint8_t keyLen, const uint8_t *rsc) {
+                    uint8_t cipher, const uint8_t *key, uint8_t keyLen, const uint8_t *rsc) {
     uint8_t msg[sizeof(sm8750_wifi_8021x_hdr) + sizeof(sm8750_wifi_8021x_key)] = {};
     const uint16_t total = sizeof(msg);
     putLe16(msg + 0, SM8750_WIFI_8021X_KEY);
@@ -327,7 +328,7 @@ static void sendKey(uint32_t gen, uint32_t seq, uint8_t pairwise, uint8_t index,
     k->generation = gen;
     k->group = pairwise ? 0u : 1u;
     k->index = index;
-    k->cipher = 4u; // CCMP-128 (kRsnCipherCcmp)
+    k->cipher = cipher;
     k->key_len = keyLen;
     memcpy(k->key, key, keyLen);
     if (rsc) {
@@ -444,7 +445,9 @@ static void wpa2Worker(thread_call_param_t, thread_call_param_t) {
         uint8_t unwrapped[512];
         size_t ulen = sizeof(unwrapped);
         bool haveGtk = false;
-        uint8_t gtk[16] = {};
+        uint8_t gtk[32] = {};
+        uint8_t gtkLen = 16;
+        uint8_t gtkCipher = (gWpa2.groupCipher == 2u) ? 2u : 4u;
         uint8_t gtkIdx = 1;
         if (keyDataLen >= 24u && aesKeyUnwrap(gWpa2.ptk + 16, pdu + 99, keyDataLen, unwrapped, &ulen)) {
             for (size_t i = 0; i + 2 <= ulen; ) {
@@ -453,7 +456,17 @@ static void wpa2Worker(thread_call_param_t, thread_call_param_t) {
                     unwrapped[i + 2] == 0x00 && unwrapped[i + 3] == 0x0f &&
                     unwrapped[i + 4] == 0xac && unwrapped[i + 5] == 0x01) {
                     gtkIdx = unwrapped[i + 6] & 0x03u;
-                    memcpy(gtk, unwrapped + i + 8, 16);
+                    const uint8_t kbytes = uint8_t(l - 6u);
+                    if (kbytes >= 32u && gtkCipher == 2u) {
+                        gtkLen = 32u;
+                    } else if (kbytes >= 32u) {
+                        gtkCipher = 2u;
+                        gtkLen = 32u;
+                    } else {
+                        gtkCipher = 4u;
+                        gtkLen = 16u;
+                    }
+                    memcpy(gtk, unwrapped + i + 8, gtkLen);
                     haveGtk = true;
                     break;
                 }
@@ -474,11 +487,11 @@ static void wpa2Worker(thread_call_param_t, thread_call_param_t) {
         memcpy(rsc, pdu + 65, 8);
         const uint32_t s1 = gWpa2.seq++, s2 = gWpa2.seq++, s3 = gWpa2.seq++, s4 = gWpa2.seq++;
         IOLockUnlock(gWpa2.lock);
-        printf("[dada-wpa2] M3 OK -> M4 + PTK + GTK(have=%u idx=%u) + AUTHORIZE (gen=%u)\n",
-               haveGtk ? 1u : 0u, gtkIdx, gen);
+        printf("[dada-wpa2] M3 OK -> M4 + PTK + GTK(have=%u idx=%u cip=%u len=%u) + AUTHORIZE (gen=%u)\n",
+               haveGtk ? 1u : 0u, gtkIdx, gtkCipher, gtkLen, gen);
         sendEapolTx(gen, s1, m4, 99);
-        sendKey(gen, s2, 1u, 0u, tk, 16u, nullptr);
-        if (haveGtk) sendKey(gen, s3, 0u, gtkIdx, gtk, 16u, rsc);
+        sendKey(gen, s2, 1u, 0u, 4u, tk, 16u, nullptr);
+        if (haveGtk) sendKey(gen, s3, 0u, gtkIdx, gtkCipher, gtk, gtkLen, rsc);
         sendAuthorize(gen, s4);
         return;
     }
@@ -497,7 +510,9 @@ static void wpa2Worker(thread_call_param_t, thread_call_param_t) {
         uint8_t unwrapped[512];
         size_t ulen = sizeof(unwrapped);
         bool haveGtk = false;
-        uint8_t gtk[16] = {};
+        uint8_t gtk[32] = {};
+        uint8_t gtkLen = 16;
+        uint8_t gtkCipher = (gWpa2.groupCipher == 2u) ? 2u : 4u;
         uint8_t gtkIdx = 1;
         if (keyDataLen >= 24u && aesKeyUnwrap(gWpa2.ptk + 16, pdu + 99, keyDataLen, unwrapped, &ulen)) {
             for (size_t i = 0; i + 2 <= ulen; ) {
@@ -506,7 +521,15 @@ static void wpa2Worker(thread_call_param_t, thread_call_param_t) {
                     unwrapped[i + 2] == 0x00 && unwrapped[i + 3] == 0x0f &&
                     unwrapped[i + 4] == 0xac && unwrapped[i + 5] == 0x01) {
                     gtkIdx = unwrapped[i + 6] & 0x03u;
-                    memcpy(gtk, unwrapped + i + 8, 16);
+                    const uint8_t kbytes = uint8_t(l - 6u);
+                    if (kbytes >= 32u) {
+                        gtkCipher = 2u;
+                        gtkLen = 32u;
+                    } else {
+                        gtkCipher = 4u;
+                        gtkLen = 16u;
+                    }
+                    memcpy(gtk, unwrapped + i + 8, gtkLen);
                     haveGtk = true;
                     break;
                 }
@@ -525,7 +548,7 @@ static void wpa2Worker(thread_call_param_t, thread_call_param_t) {
         const uint32_t s1 = gWpa2.seq++, s2 = gWpa2.seq++;
         IOLockUnlock(gWpa2.lock);
         sendEapolTx(gen, s1, gm2, 99);
-        if (haveGtk) sendKey(gen, s2, 0u, gtkIdx, gtk, 16u, rsc);
+        if (haveGtk) sendKey(gen, s2, 0u, gtkIdx, gtkCipher, gtk, gtkLen, rsc);
         return;
     }
 
@@ -558,6 +581,7 @@ static inline bool onPortMessage(const uint8_t *msg, uint32_t len) {
     } else if (hdr->type == SM8750_WIFI_8021X_LINK && blen >= sizeof(sm8750_wifi_8021x_link)) {
         const auto *l = reinterpret_cast<const sm8750_wifi_8021x_link *>(body);
         gWpa2.generation = l->generation;
+        gWpa2.groupCipher = (l->group == 2u) ? 2u : 4u;
         memcpy(gWpa2.own, l->own, 6);
         memcpy(gWpa2.bssid, l->bssid, 6);
         gWpa2.staRsneLen = (l->own_rsn_len <= 64u) ? l->own_rsn_len : 64u;

@@ -21,6 +21,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -573,6 +574,7 @@ bool bringUp() {
 // Provider nub supplying AppleUSBXDCI's MMIO window and GIC SPI 165 interrupt.
 class DadaDwc3Nub;
 static DadaDwc3Nub *volatile gActiveNub;
+static volatile uint64_t gLastUsbIrqTicks;
 static bool gLineAttached;
 
 class DadaDwc3Nub : public IOService {
@@ -585,6 +587,7 @@ class DadaDwc3Nub : public IOService {
     static void primary(void *) {
         DadaDwc3Nub *self = gActiveNub;
         native_usb_stats[11] = native_usb_stats[11] + 1u;
+        gLastUsbIrqTicks = mach_continuous_time();
         if (self && self->action) self->action(self->target, self->refcon, self, 0);
     }
 
@@ -805,10 +808,13 @@ extern "C" void dada_dwc3_publish(void) {
 }
 
 extern "C" bool dada_usb_is_plugged(void) {
-    if (!gGlobals.va) return false;
-    const uint32_t dsts = gGlobals.va[0x70c / 4];
-    const uint32_t lnkst = (dsts >> 18) & 0xfu;
-    return lnkst <= 3u; // U0..U3 active USB link
+    if (!gGlobals.va || native_usb_stats[11] == 0u) return false;
+    const uint64_t last = gLastUsbIrqTicks;
+    if (last == 0u) return false;
+    const uint64_t now = mach_continuous_time();
+    uint64_t deltaNs = 0;
+    if (now > last) absolutetime_to_nanoseconds(now - last, &deltaNs);
+    return deltaNs < 12ULL * 1000000000ULL;
 }
 
 extern "C" size_t dada_usb_snap_line(char *out, size_t cap) {

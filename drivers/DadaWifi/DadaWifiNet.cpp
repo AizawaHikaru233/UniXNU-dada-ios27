@@ -65,7 +65,9 @@ int sm8750_kev_post_msg(struct kev_msg *) __asm__("_kev_post_msg");
 errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 void dada_wifi_net_start(IOService *wifiService);
 extern volatile int native_staged_apps_stage, native_staged_apps_files, native_staged_apps_error;
-extern volatile int native_staged_union_stage, native_staged_union_status, native_ls_store_status;
+extern volatile int native_staged_union_stage, native_staged_union_status, native_lib_union_status, native_ls_store_status;
+extern volatile int dada_auth_inject_ok, dada_auth_inject_err, dada_auth_inject_last_err, dada_auth_amfi90_ok;
+extern char dada_auth_inject_procs[128];
 }
 
 namespace {
@@ -159,9 +161,10 @@ static void postApple80211Event(uint32_t eventCode, const LinkEvent &link = {}) 
     const void *payloadPtr = nullptr;
     uint32_t payloadLen = 0;
     if (eventCode == kEvAssocDone) {
-        // iOS 27 (24A446) IO80211 async ASSOC_DONE payload: 540 bytes, result at +0x214 (0=ok), valid=1 at +0x218.
-        // Report -3924 (APPLE80211_ERR_AUTH_FAIL / wrong password) on 4-way/auth failure and -3905 on timeout.
-        const int32_t res = gNet.state->association.authorized ? 0
+        // iOS 27 (24A446) IO80211 async ASSOC_DONE payload: 540 bytes.
+        // Live wifid trace proved +0x214 == 0 yields _dispatchAsyncAssocEvent:-3902 (fail),
+        // while +0x214 == 1 (+0x218 == 1) completes Apple80211AssociateAsync with success!
+        const int32_t res = gNet.state->association.authorized ? 1
                           : (gNet.state->association.result == 9u ? -3905 : -3924);
         const uint32_t valid = 1u;
         memcpy(assocDoneBuf + 0x214, &res, sizeof(res));
@@ -317,17 +320,25 @@ static void syncAssociation(bool notify) {
         le.rssi = next.rssi;
         le.noise = uint16_t(next.noise);
         le.involuntary = raw.user_stop ? 0 : 1;
-        // Complete explicit iOS joins ONLY once per generation: after WPA2 port authorization
-        // succeeds, or after the join definitively fails/times out (never prematurely at st=3).
+        // Reset completion latch when a new attempt or rearm() starts (res=0).
+        if (next.result == 0u && !next.authorized) {
+            gNet.lastAssocDoneGen = 0u;
+        }
+        // Always emit ASSOC_DONE(0) on newlyAuthorized (even after a rearm() on the same generation);
+        // only emit failure ASSOC_DONE once per generation attempt.
         const bool newlyAuthorized = next.authorized && (!old.authorized || old.generation != next.generation);
         const bool joinFailed = !next.authorized && next.generation != 0 && next.result >= 2u && !raw.user_stop;
-        const bool emitAssocDone = (next.generation != 0 && next.generation != gNet.lastAssocDoneGen) &&
-                                   (newlyAuthorized || joinFailed);
+        const bool emitAssocDone = newlyAuthorized ||
+                                   (joinFailed && next.generation != gNet.lastAssocDoneGen);
         const bool linkDown = (old.authorized && !next.authorized) || joinFailed;
-        if (emitAssocDone) gNet.lastAssocDoneGen = next.generation;
+        if (emitAssocDone && next.generation != 0u) gNet.lastAssocDoneGen = next.generation;
         netDiagLog("assoc gen=%u st=%u ass=%u auth=%u res=%u done=%u dn=%u",
                    next.generation, next.state, next.associated ? 1u : 0u,
                    next.authorized ? 1u : 0u, next.result, emitAssocDone ? 1u : 0u, linkDown ? 1u : 0u);
+        printf("[dada-wifi-net] assoc gen=%u st=%u ass=%u auth=%u res=%u ustop=%u done=%u dn=%u\n",
+               next.generation, next.state, next.associated ? 1u : 0u,
+               next.authorized ? 1u : 0u, next.result, raw.user_stop ? 1u : 0u,
+               emitAssocDone ? 1u : 0u, linkDown ? 1u : 0u);
         if (emitAssocDone) postApple80211Event(kEvAssocDone, le);
         if (newlyAuthorized || linkDown) {
             postApple80211Event(kEvLinkChanged, le);
@@ -346,6 +357,18 @@ static void pollTimer(thread_call_param_t, thread_call_param_t) {
                  native_staged_apps_stage, native_staged_apps_files, native_staged_apps_error,
                  native_staged_union_stage, native_staged_union_status, native_ls_store_status);
         gNet.ifaceSvc->setProperty("dada-staged-apps", stbuf);
+    }
+    if (gNet.ifaceSvc) {
+        static int lastAuthSig = -1;
+        const int sig = (dada_auth_inject_ok << 16) ^ (dada_auth_inject_err << 8) ^ dada_auth_amfi90_ok;
+        if (sig != lastAuthSig) {
+            lastAuthSig = sig;
+            char abuf[224];
+            snprintf(abuf, sizeof(abuf), "libmnt=%d inj=%d/%d(e=%d) amfi90=%d procs=%s",
+                     native_lib_union_status, dada_auth_inject_ok, dada_auth_inject_err,
+                     dada_auth_inject_last_err, dada_auth_amfi90_ok, dada_auth_inject_procs);
+            gNet.ifaceSvc->setProperty("dada-auth-diag", abuf);
+        }
     }
     const int avail = sm8750_wifi_assoc_radio_usable() ? 1 : 0;
     if (avail != gNet.lastDriverAvail) {
@@ -508,9 +531,55 @@ static errno_t wifiIfIoctl(ifnet_t ifp, unsigned long cmd, void *data) {
                 const int e = sm8750_wifi_net_menu_join_profile(&a.associationProfileData);
                 sm8750_wifi_profile_wipe(&a.associationProfileData);
                 netDiagLog("menu_join ssid=%u sec=%u psk=%u -> e=%d", ssidLen, sec, pskLen, e);
-                if (e) a.error = e;
+                printf("[dada-wifi-net] SET20 menu_join ssid=%u sec=%u psk=%u -> e=%d\n", ssidLen, sec, pskLen, e);
+                if (e) {
+                    a.error = e;
+                } else {
+                    // Wait synchronously for the station to authorize or fail (matching Sm8750Wifi80211::waitAssociationOutcome)
+                    // so iOS wifid observes the live association immediately instead of cutting the join and retrying 9x.
+                    struct sm8750_wifi_assoc_snapshot raw = {};
+                    uint32_t gen = 0;
+                    if (sm8750_wifi_assoc_snapshot(&raw) == 0 && raw.version == SM8750_WIFI_ASSOC_SNAPSHOT_VERSION) {
+                        gen = raw.join_generation;
+                    }
+                    uint64_t start = 0, now = 0, elapsedNs = 0;
+                    clock_get_uptime(&start);
+                    const uint64_t budgetNs = (sm8750_wifi_assoc_radio_usable() ? 10000ULL : 20000ULL) * 1000000ULL;
+                    const char *outcome = "timeout";
+                    for (;;) {
+                        IOSleep(50);
+                        memset(&raw, 0, sizeof(raw));
+                        if (sm8750_wifi_assoc_snapshot(&raw) != 0 || raw.version != SM8750_WIFI_ASSOC_SNAPSHOT_VERSION) {
+                            outcome = "no_snap";
+                            break;
+                        }
+                        clock_get_uptime(&now);
+                        absolutetime_to_nanoseconds(now - start, &elapsedNs);
+                        if (gen != 0 && raw.join_generation != gen) { outcome = "superseded"; break; }
+                        if (!raw.power) { outcome = "power_off"; break; }
+                        if (raw.authorized) { outcome = "authorized"; break; }
+                        if (raw.associate_result == 2u || raw.associate_result == 9u) {
+                            outcome = (raw.associate_result == 9u) ? "timed_out" : "failed";
+                            break;
+                        }
+                        if (elapsedNs >= budgetNs) { outcome = raw.associated ? "assoc_no_auth" : "timeout"; break; }
+                    }
+                    netDiagLog("wait gen=%u: %s (%llums)", gen, outcome, (unsigned long long)(elapsedNs / 1000000ULL));
+                    printf("[dada-wifi-net] SET20 wait gen=%u: %s (%llums)\n", gen, outcome, (unsigned long long)(elapsedNs / 1000000ULL));
+                    syncAssociation(true);
+                    if (!raw.authorized) {
+                        a.error = (raw.associate_result == 9u) ? ETIMEDOUT : EIO;
+                    }
+                }
             } else {
-                netDiagLog("assoc rejected prob=%u len=%u", a.associationProblem, a.associationLayout);
+                netDiagLog("assoc rejected prob=%u len=%u h8=0x%x hC=0x%x kl=%u kc=%u",
+                           a.associationProblem, a.associationLayout,
+                           a.associationHeader8, a.associationHeaderC,
+                           a.associationCredentialLength, a.associationCredentialCipher);
+                printf("[dada-wifi-net] SET20 rejected prob=%u len=%u h8=0x%x hC=0x%x kl=%u kc=%u\n",
+                       a.associationProblem, a.associationLayout,
+                       a.associationHeader8, a.associationHeaderC,
+                       a.associationCredentialLength, a.associationCredentialCipher);
             }
         }
         if (scanSet && !a.error) {
