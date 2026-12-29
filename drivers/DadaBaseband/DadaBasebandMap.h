@@ -96,6 +96,31 @@
 #define DADA_BB_SMP2P_SMEM_OUT          0x1B3u /* 435: APPS -> MPSS */
 #define DADA_BB_SMP2P_SMEM_IN           0x1ACu /* 428: MPSS -> APPS */
 
+/*
+ * Below-4 GiB PAS metadata scratch window (QSEE pas_init_image requires < 4 GiB,
+ * 4 KiB-aligned, physically contiguous, uncached DRAM).
+ * Verified against Xiaomi 15 MODEM-FW.bin + NON-HLOS.bin actual .mdt sizes:
+ *   - modem_dtb.mdt = 5,396 B -> 2 pages (0x2000)
+ *   - modem.mdt     = 9,016 B -> 3 pages (0x3000)
+ *   - ipa_fws.mdt   = 4,204 B -> 2 pages (0x2000)
+ * Total 0x7000 at 0x81480000 sits cleanly between 0x81200000+0x280000 and
+ * xbl_dtlog_region@81A00000.
+ */
+#define DADA_BB_LOW_META_BASE           0x81480000ull
+#define DADA_BB_LOW_META_SPAN           0x00007000ull
+#define DADA_BB_LOW_META_DTB_OFF        0x0000ull
+#define DADA_BB_LOW_META_DTB_SPAN       0x2000ull
+#define DADA_BB_LOW_META_IMAGE_OFF      0x2000ull
+#define DADA_BB_LOW_META_IMAGE_SPAN     0x3000ull
+#define DADA_BB_LOW_META_IPA_OFF        0x5000ull
+#define DADA_BB_LOW_META_IPA_SPAN       0x2000ull
+
+/* Xiaomi 15 (dada) UFS GPT partition names (verified from flash_all_except_storage.sh) */
+#define DADA_BB_PART_MODEM_FW_A         "modemfirmware_a"
+#define DADA_BB_PART_MODEM_FW_B         "modemfirmware_b"
+#define DADA_BB_PART_MODEM_A            "modem_a"
+#define DADA_BB_PART_MODEM_B            "modem_b"
+
 typedef struct dada_bb_region {
     const char *name;
     uint64_t base;

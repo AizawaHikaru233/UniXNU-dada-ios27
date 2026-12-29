@@ -34,7 +34,21 @@ int main(void) {
     assert(!regions_overlap(DADA_BB_IPA_IOVA_BASE, DADA_BB_IPA_IOVA_SIZE,
                             DADA_BB_IPA_IMEM_BASE, DADA_BB_IPA_IMEM_SIZE));
 
-    /* 3. Verify Mav25 V57AP ChipId & IPA v5.5 SMMU SID alignment. */
+    /* 3. Verify below-4 GiB LowMeta scratch window fits actual Xiaomi 15 .mdt sizes
+     *    and never overlaps any reserved memory region. */
+    assert(DADA_BB_LOW_META_BASE + DADA_BB_LOW_META_SPAN < 0x100000000ull);
+    assert(DADA_BB_LOW_META_DTB_SPAN >= 5396u);   /* modem_dtb.mdt */
+    assert(DADA_BB_LOW_META_IMAGE_SPAN >= 9016u); /* modem.mdt */
+    assert(DADA_BB_LOW_META_IPA_SPAN >= 4204u);   /* ipa_fws.mdt */
+    assert(DADA_BB_LOW_META_DTB_OFF + DADA_BB_LOW_META_DTB_SPAN == DADA_BB_LOW_META_IMAGE_OFF);
+    assert(DADA_BB_LOW_META_IMAGE_OFF + DADA_BB_LOW_META_IMAGE_SPAN == DADA_BB_LOW_META_IPA_OFF);
+    assert(DADA_BB_LOW_META_IPA_OFF + DADA_BB_LOW_META_IPA_SPAN == DADA_BB_LOW_META_SPAN);
+    for (size_t i = 0; i < n; ++i) {
+        assert(!regions_overlap(DADA_BB_LOW_META_BASE, DADA_BB_LOW_META_SPAN,
+                                kDadaBbReservedRegions[i].base, kDadaBbReservedRegions[i].size));
+    }
+
+    /* 4. Verify Mav25 V57AP ChipId & IPA v5.5 SMMU SID alignment. */
     assert(DADA_BB_CBS_CHIP_ID == 0x001F30E1u);
     assert(DADA_BB_IPA_SMMU_SID_AP == 0x04A0u);
     assert(DADA_BB_GSI_BASE == DADA_BB_IPA_BASE + 0x4000ull);

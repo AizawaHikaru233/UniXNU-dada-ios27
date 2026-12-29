@@ -336,9 +336,10 @@ static void pollBatteryAndPublish() {
         if (bqRead16(0x10u, rawRem) && rawRem <= 10000u) gPwr.remMah = rawRem;
         if (bqRead16(0x12u, rawFcc) && rawFcc >= 1000u && rawFcc <= 10000u) gPwr.fccMah = rawFcc;
         if (bqRead16(0x2au, rawCyc) && rawCyc <= 10000u) gPwr.cycles = rawCyc;
+        const bool usbPlugged = dada_usb_is_plugged();
         const bool isChargingHw = (gPwr.ma > 20) || ((gPwr.flags & 0x0040u) == 0);
-        gPwr.external = isChargingHw;
-        gPwr.charging = isChargingHw && (gPwr.soc < 100u || gPwr.ma > 20);
+        gPwr.external = isChargingHw || usbPlugged;
+        gPwr.charging = (isChargingHw || usbPlugged) && (gPwr.soc < 100u || gPwr.ma > 20);
     } else {
         ++gPwr.i2cFail;
     }
