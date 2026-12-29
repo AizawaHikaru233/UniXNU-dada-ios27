@@ -16,7 +16,7 @@
 | --- | --- |
 | 板级名称（`board.name`） | `dada-ios27` |
 | 设备 | 小米 15（`dada`） |
-| SoC | 高通 SM8750（`soc/sm8750`，本地源覆盖） |
+| SoC | 高通 SM8750（`feeds.toml` 固定至 [`AizawaHikaru233/UniXNU-sm8750-common`](https://github.com/AizawaHikaru233/UniXNU-sm8750-common) `da9bf12b`） |
 | OS 配置 | `ios-27.0.1-24A446-v57ap`（Darwin `25.5.0`，XNU `12377.121.6`，`arm64e`） |
 | 源 IPSW | `iPhone18,3_27.0.1_24A446_Restore.ipsw`（`v57ap`，`chip_id = 33104`，`board_id = 8`） |
 | 页表大小 | 4 KiB（`CONFIG_XNU_ARM64_16K_PAGES=n`，`CONFIG_XNU_NATIVE_CS_HASH_CACHE=y`） |
@@ -71,7 +71,7 @@ UniXNU-dada-ios27/
   board.toml                     # Format 2 板级配置
   porting.toml                   # 覆盖 13 个领域的结构化移植记录
   proprietary-files.txt          # 原厂固件清单与 SHA-256 哈希
-  feeds.toml                     # SM8750 SoC 本地源配置
+  feeds.toml                     # 固定提交的 SM8750 SoC 源（`AizawaHikaru233/UniXNU-sm8750-common`）
   local.toml.example             # 本机路径覆盖模板（local.toml 被忽略）
   unixnu.lock                    # `unixnu fetch` 生成的上游提交锁定文件
   configs/
@@ -92,7 +92,6 @@ UniXNU-dada-ios27/
   patches/xnu/                   # 按顺序应用的板级 XNU 补丁序列（`series`）
   scripts/                       # 归档构建脚本、根卷/Data 种子脚本、ABI JSON 锁定文件
   tools/dada-mtlprobe/           # Metal 用户态探测工具
-  firmware/dada-gpu/             # 注意：私有 GPU 固件（需移出仓库并放入 .cache/firmware）
 ```
 
 ## 环境依赖
@@ -103,10 +102,11 @@ UniXNU-dada-ios27/
 - 构建 `NativeAdrenoMetal.bundle`（`gpu.addon`）需要：`ninja`、`bison`、`llvm`（可选 `llvm@17`）、Rust `nightly` + `rust-src`，以及 [chashaochang/NativeMetal-Adreno830](https://github.com/chashaochang/NativeMetal-Adreno830)。
 - 使用 `--recurse-submodules` 克隆的 [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) 主仓库。
 - 设备 UEFI 仓库（`uefi-dada`，需包含 `board.toml` `[firmware]` 指定的 `Platforms/Xiaomi/dadaPkg/dada.dsc`）。
+- 从自有设备提取的高通 Adreno 830 原厂固件（`vendor_a/firmware_mnt`），匹配 [`proprietary-files.txt`](proprietary-files.txt) 中的 SHA-256 哈希，放入 `.cache/firmware/`（或通过 `UNIXNU_FIRMWARE_DIR` 指定路径）。
 
 ## 本地构建
 
-将本机路径覆盖写入被 `.gitignore` 忽略的 `local.toml`（详见[设备仓库 — 本地开发](https://unixnu.com/zh/porting/device-repository#local-development)）：
+`feeds.toml` 已固定共享 SoC 仓库 [`AizawaHikaru233/UniXNU-sm8750-common`](https://github.com/AizawaHikaru233/UniXNU-sm8750-common)。如需测试本地 SoC 改动，可将 `local.toml.example` 复制为被 `.gitignore` 忽略的 `local.toml` 进行覆盖（详见[设备仓库 — 本地开发](https://unixnu.com/zh/porting/device-repository#local-development)）：
 
 ```toml
 # UniXNU-dada-ios27/local.toml
@@ -179,16 +179,17 @@ python3 scripts/build-dada-a830-metal.py \
 
 - `.github/workflows/build-ios27-kernel.yml`（`workflow_dispatch`，`macos-26`）：构建 `arm64e` iOS 27.0.1 内核，并可选生成校验 `.vroot` 表、持久化 APFS Data 种子（默认 `96` GiB）、TrustCache 包与 `userdata-root-sparse.img`。
 - `.github/workflows/build-a830-metal.yml`（`workflow_dispatch`，`macos-26`）：构建 `NativeAdrenoMetal.bundle`、`gpu.addon` 与 `owner-trust.bundle`。
+- `.github/workflows/porting-record.yml`（`push`、`pull_request`）：调用上游 `UniXNU/UniXNU` 工作流校验 `porting.toml`。
 
-## 与上游提交规范的待补齐项
+## 上游收录状态与后续事项
 
-在提交至上游 [UniXNU 设备目录](https://unixnu.com/zh/porting/records#publishing-and-reuse) 前，仍需完成以下涉及核心文件或远端仓库的步骤：
+本仓库已公开、已添加 `unixnu` GitHub topic、已移除仓库内的私有厂商固件（改为在 `proprietary-files.txt` 登记并从 `.cache/firmware/` 或 `UNIXNU_FIRMWARE_DIR` 读取）、`feeds.toml` 已固定共享仓库 [`AizawaHikaru233/UniXNU-sm8750-common`](https://github.com/AizawaHikaru233/UniXNU-sm8750-common)，并已包含通过校验的 `porting.toml` 与 `.github/workflows/porting-record.yml`。
 
-1. 将 `firmware/dada-gpu/` 下的私有固件从仓库与 Git 历史中移除，存至 `.cache/firmware`，并同步修改 `scripts/data/dada-gpu-firmware.json` 及固件加载脚本（哈希已登记在 `proprietary-files.txt`）。
-2. 在确定 `uefi-dada` 仓库地址与固件提取流程后，补齐 `scripts/package.sh` 与 `.github/workflows/package.yml`。
-3. 将 `feeds.toml` 中的 `local = "soc/sm8750"` 替换为固定提交的共享 SoC 仓库（`UniXNU-<soc>-common`），并确认 `unixnu.lock` 完整。
-4. 在 `porting.toml` 中补充绑定 40 位 commit 的公开构建/真机验证日志，将相应领域升级为 `host-verified` / `device-verified`。
-5. 提交推送后，为 GitHub 仓库添加 `unixnu` topic（`gh repo edit <OWNER>/<REPO> --add-topic unixnu`）。
+后续可选/待完善项：
+
+1. 在确定 `uefi-dada` 仓库地址与固件提取流程后，补齐上游模板的 `scripts/package.sh` 与 `.github/workflows/package.yml`（当前构建使用 `build-ios27-kernel.yml` 与 `build-a830-metal.yml`）。
+2. 在 `porting.toml` 中补充绑定 40 位 commit 的公开构建/真机验证日志，将相应领域升级为 `host-verified` / `device-verified`。
+3. 确认上游 [`sync-devices.yml`](https://github.com/UniXNU/UniXNU/actions/workflows/sync-devices.yml)（每天 `00:00` 与 `12:00 UTC` 自动扫描）完成收录。
 
 ## 参考文档
 

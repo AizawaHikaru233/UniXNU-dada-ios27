@@ -16,7 +16,7 @@ Xiaomi 15 (`dada`, Qualcomm SM8750) board repository for [UniXNU](https://github
 | --- | --- |
 | Board (`board.name`) | `dada-ios27` |
 | Device | Xiaomi 15 (`dada`) |
-| SoC | Qualcomm SM8750 (`soc/sm8750`, local source override) |
+| SoC | Qualcomm SM8750 (`feeds.toml` pinned to [`AizawaHikaru233/UniXNU-sm8750-common`](https://github.com/AizawaHikaru233/UniXNU-sm8750-common) `da9bf12b`) |
 | OS Profile | `ios-27.0.1-24A446-v57ap` (Darwin `25.5.0`, XNU `12377.121.6`, `arm64e`) |
 | Donor IPSW | `iPhone18,3_27.0.1_24A446_Restore.ipsw` (`v57ap`, `chip_id = 33104`, `board_id = 8`) |
 | Page Size | 4 KiB (`CONFIG_XNU_ARM64_16K_PAGES=n`, `CONFIG_XNU_NATIVE_CS_HASH_CACHE=y`) |
@@ -71,7 +71,7 @@ UniXNU-dada-ios27/
   board.toml                     # Format 2 board configuration
   porting.toml                   # Structured 13-area porting record
   proprietary-files.txt          # Stock firmware manifest & SHA-256 pins
-  feeds.toml                     # Local SM8750 SoC feed override
+  feeds.toml                     # Pinned SM8750 SoC feed (`AizawaHikaru233/UniXNU-sm8750-common`)
   local.toml.example             # Template for ignored machine-local overrides
   unixnu.lock                    # Pinned upstream git revisions written by `unixnu fetch`
   configs/
@@ -92,7 +92,6 @@ UniXNU-dada-ios27/
   patches/xnu/                   # Ordered board XNU patch series (`series`)
   scripts/                       # Archive builders, root/Data seed scripts, ABI JSON pins
   tools/dada-mtlprobe/           # Metal userspace probe utility
-  firmware/dada-gpu/             # NOTE: proprietary GPU firmware (to be moved to .cache/firmware)
 ```
 
 ## Prerequisites
@@ -103,10 +102,11 @@ UniXNU-dada-ios27/
 - For building `NativeAdrenoMetal.bundle` (`gpu.addon`): `ninja`, `bison`, `llvm` (optional `llvm@17`), Rust `nightly` with `rust-src`, and [chashaochang/NativeMetal-Adreno830](https://github.com/chashaochang/NativeMetal-Adreno830).
 - A checkout of [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) cloned with `--recurse-submodules`.
 - Device UEFI repository (`uefi-dada`, configured with `Platforms/Xiaomi/dadaPkg/dada.dsc` as listed in `board.toml` `[firmware]`).
+- Stock Qualcomm Adreno 830 firmware extracted from your own device (`vendor_a/firmware_mnt`), matching the SHA-256 hashes in [`proprietary-files.txt`](proprietary-files.txt), placed in `.cache/firmware/` (or overridden via `UNIXNU_FIRMWARE_DIR`).
 
 ## Local Build
 
-Keep machine-specific overrides in the ignored `local.toml` (see [Device repository — Local development](https://unixnu.com/porting/device-repository#local-development)):
+`feeds.toml` already pins the shared [`AizawaHikaru233/UniXNU-sm8750-common`](https://github.com/AizawaHikaru233/UniXNU-sm8750-common) SoC repository. To test local SoC changes instead, copy `local.toml.example` to the ignored `local.toml` (see [Device repository — Local development](https://unixnu.com/porting/device-repository#local-development)):
 
 ```toml
 # UniXNU-dada-ios27/local.toml
@@ -179,16 +179,17 @@ python3 scripts/build-dada-a830-metal.py \
 
 - `.github/workflows/build-ios27-kernel.yml` (`workflow_dispatch`, `macos-26`): builds the `arm64e` iOS 27.0.1 kernel and optionally generates verified `.vroot` tables, the persistent APFS Data seed (default `96` GiB), TrustCache bundle, and `userdata-root-sparse.img`.
 - `.github/workflows/build-a830-metal.yml` (`workflow_dispatch`, `macos-26`): builds `NativeAdrenoMetal.bundle`, `gpu.addon`, and `owner-trust.bundle`.
+- `.github/workflows/porting-record.yml` (`push`, `pull_request`): validates `porting.toml` via the upstream `UniXNU/UniXNU` workflow.
 
-## Upstream Compliance Gaps
+## Upstream Status & Remaining Items
 
-Before registering this repository with the upstream [UniXNU device catalog](https://unixnu.com/porting/records#publishing-and-reuse), the following core-file and repository steps remain:
+This repository is public, carries the `unixnu` GitHub topic, excludes proprietary vendor firmware binaries (documented in `proprietary-files.txt` and loaded from `.cache/firmware/` or `UNIXNU_FIRMWARE_DIR`), pins [`AizawaHikaru233/UniXNU-sm8750-common`](https://github.com/AizawaHikaru233/UniXNU-sm8750-common) in `feeds.toml`, and includes a validated `porting.toml` with `.github/workflows/porting-record.yml`.
 
-1. Remove proprietary binaries under `firmware/dada-gpu/` from the repo and Git history, store them in `.cache/firmware`, and update `scripts/data/dada-gpu-firmware.json` / firmware loaders accordingly (hashes are already recorded in `proprietary-files.txt`).
-2. Add `scripts/package.sh` and `.github/workflows/package.yml` once `uefi-dada` checkout coordinates and firmware extraction are finalized.
-3. Replace `local = "soc/sm8750"` in `feeds.toml` with a pinned Git commit to a shared SoC repository (`UniXNU-<soc>-common`) or upstream it appropriately, and verify `unixnu.lock`.
-4. Attach commit-pinned public host/device logs to `porting.toml` to upgrade areas from `implemented` to `host-verified` / `device-verified`.
-5. Commit/push and add the `unixnu` GitHub repository topic (`gh repo edit <OWNER>/<REPO> --add-topic unixnu`).
+Remaining follow-up items:
+
+1. Add `scripts/package.sh` and `.github/workflows/package.yml` once `uefi-dada` checkout coordinates and firmware extraction are finalized (builds currently use `build-ios27-kernel.yml` and `build-a830-metal.yml`).
+2. Attach commit-pinned public host/device logs to `porting.toml` to upgrade areas from `implemented` to `host-verified` / `device-verified`.
+3. Confirm pickup by the upstream [`sync-devices.yml`](https://github.com/UniXNU/UniXNU/actions/workflows/sync-devices.yml) catalog workflow (runs at `00:00` and `12:00 UTC`).
 
 ## References
 
