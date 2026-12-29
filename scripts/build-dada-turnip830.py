@@ -259,7 +259,8 @@ def main():
 
     objects += stage_accelerator(base / 'DadaTurnipAccelerator.cpp', out, cxx_record, extra, sdk)
 
-    fw_asm = firmware_assembly(pins, DEVICE / pins['directory'])
+    fw_dir = Path(os.environ['UNIXNU_FIRMWARE_DIR']).resolve() if os.environ.get('UNIXNU_FIRMWARE_DIR') else (DEVICE / pins['directory'])
+    fw_asm = firmware_assembly(pins, fw_dir)
     fw_s, fw_o = out / 'obj/firmware.S', out / 'obj/firmware.o'
     fw_s.write_text(fw_asm)
     subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', str(fw_s), '-o', str(fw_o)], check=True)

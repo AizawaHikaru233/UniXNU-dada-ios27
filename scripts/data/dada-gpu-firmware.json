@@ -1,7 +1,7 @@
 {
   "comment": "Xiaomi 15 (dada, SM8750) stock Adreno 830 firmware pins extracted from vendor_a/firmware_mnt.",
   "firmware": {
-    "directory": "firmware/dada-gpu",
+    "directory": ".cache/firmware",
     "files": {
       "gen80000_gmu.bin": {
         "bytes": 88896,

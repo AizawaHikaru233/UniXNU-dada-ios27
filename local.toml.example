@@ -1,0 +1,13 @@
+# Copy to local.toml (ignored by Git) for machine-specific source overrides.
+# Relative paths resolve from this file's directory.
+# Command-line flags (--local, --local-drivers, --local-module) take precedence.
+
+[[source]]
+name = "sm8750"
+kind = "soc"
+local = "soc/sm8750"
+
+# Optional local category overrides:
+# [local]
+# drivers = "~/Code/dev/drivers"
+# kits = "~/Code/dev/kits"

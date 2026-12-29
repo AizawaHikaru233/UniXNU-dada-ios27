@@ -312,7 +312,8 @@ def main():
     staged, accel_bindings, plan_path = stage_accelerator(source, out, cxx_record, extra, sdk)
     objects += staged
 
-    fw_asm, embedded_fw = firmware_assembly(pins, DEVICE / pins['directory'])
+    fw_dir = Path(os.environ['UNIXNU_FIRMWARE_DIR']).resolve() if os.environ.get('UNIXNU_FIRMWARE_DIR') else (DEVICE / pins['directory'])
+    fw_asm, embedded_fw = firmware_assembly(pins, fw_dir)
     fw_s = out / 'obj/firmware.S'
     fw_o = out / 'obj/firmware.o'
     fw_s.write_text(fw_asm)
