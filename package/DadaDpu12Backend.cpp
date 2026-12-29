@@ -59,16 +59,25 @@ constexpr uint32_t kSsppSrc0Addr    = 0x14u;
 constexpr uint32_t kSsppYStride0    = 0x24u;
 constexpr uint32_t kSsppSrcFormat   = 0x30u;
 constexpr uint32_t kSsppUnpack      = 0x34u;
-constexpr uint32_t kCtl0FetchActive = 0x150fcu;
+constexpr uint32_t kTopIntrStatus   = 0x014u;
+constexpr uint32_t kTopIntrClear    = 0x018u;
 constexpr uint32_t kCtl0Flush       = 0x15018u;
+constexpr uint32_t kCtl0Start       = 0x1501cu;
+constexpr uint32_t kCtl0SwReset     = 0x15030u;
+constexpr uint32_t kCtl0FetchActive = 0x150fcu;
 
-// INTF1 (0x35000) tear-check & autorefresh registers (SM8750 DPU 12.0)
+// INTF1 (0x35000) tear-check & autorefresh registers (SM8750 DPU 12.0, DpuCommand.h)
 constexpr uint32_t kIntf1FrameCnt       = 0x350acu;
+constexpr uint32_t kIntf1Mux            = 0x3525cu;
+constexpr uint32_t kIntf1TearCheckEn    = 0x35284u;
 constexpr uint32_t kIntf1TearVsync      = 0x35288u;
+constexpr uint32_t kIntf1TearIrqLine    = 0x352a4u;
 constexpr uint32_t kIntf1TearSentLine   = 0x352b0u;
 constexpr uint32_t kIntf1TearAutoref    = 0x352b4u;
 constexpr uint32_t kTeConnected         = 1u << 20;
 constexpr uint32_t kAutorefreshOn       = 1u << 31;
+constexpr uint64_t kDoneTimeoutUs       = 84000ULL; // KICKOFF_TIMEOUT_MS (84 ms)
+constexpr uint32_t kResetTimeoutUs      = 2000u;    // DPU_REG_RESET_TIMEOUT_US
 
 // DSI0 (0x0ae94000) command-FIFO registers (SM8750 DSI 2.9 / 6G)
 constexpr uint32_t kDsiCtrl             = 0x004u;
@@ -151,6 +160,24 @@ struct DadaDpu12Ctx {
     bool ahbReady = false;
     bool panelBlanked = false;
     bool panelOff = false;
+    // SM8750 DPU 12.0 command-mode on-demand frame sync (ported from Sm8750Dpu/DpuCommand.h):
+    // disable INTF1 autorefresh for compositor frames, trigger each frame with CTL0_START,
+    // and wait for PINGPONG_DONE (TOP_INTR_STATUS bit 8+pp) before retiring/reusing surfaces.
+    bool demandCapable = false;
+    bool demand = false;
+    bool demandFailed = false;
+    uint32_t ppDoneBit = 0u;
+    volatile uint32_t framePending = 0u;
+    uint64_t frameStartedUs = 0ULL;
+    uint64_t demandStarts = 0ULL;
+    uint64_t demandLost = 0ULL;
+    // Live scanout synchronization so Adreno 830 never overwrites a framebuffer while DPU 12 scans it out.
+    native_dpu::SurfaceKey activeSurface = {};
+    native_dpu::SurfaceKey pendingSurface = {};
+    native_dpu::SurfaceKey reservedSurface = {};
+    volatile uint64_t activeKey = 0;
+    volatile uint64_t pendingKey = 0;
+    volatile uint64_t reservedKey = 0;
 };
 
 static DadaDpu12Ctx gCtx;
@@ -217,6 +244,85 @@ static void resumeAutorefreshLocked(DadaDpu12Ctx *c) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+// Disable INTF1 autorefresh and wait for two consecutive idle line readings so the last
+// automatic frame's PINGPONG_DONE interrupt has also finished (DpuCommand.h:quiet()).
+static bool pauseAutorefreshLocked(DadaDpu12Ctx *c) {
+    if (!c || !c->mdp) return false;
+    const uint32_t teArSaved = rd32(c->mdp, kIntf1TearAutoref);
+    if ((teArSaved & kAutorefreshOn) == 0u) return true;
+    c->savedAutoref = teArSaved;
+    const uint32_t teVsSaved = rd32(c->mdp, kIntf1TearVsync);
+    wr32(c->mdp, kIntf1TearVsync, teVsSaved & ~kTeConnected);
+    wr32(c->mdp, kIntf1TearAutoref, teArSaved & ~kAutorefreshOn);
+    __asm__ volatile("dsb sy" ::: "memory");
+    unsigned idle = 0u;
+    for (uint32_t ms = 0u; idle < 2u && ms <= 84u; ms += 2u) {
+        IOSleep(2);
+        const uint32_t line = rd32(c->mdp, kIntf1TearSentLine) & 0xffffu;
+        idle = (line == 0u || line >= c->height) ? (idle + 1u) : 0u;
+    }
+    wr32(c->mdp, kIntf1TearVsync, teVsSaved | kTeConnected);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (idle >= 2u) return true;
+    printf("[dada-dpu12] autorefresh quiet timeout (line=%u): staying in automatic mode\n",
+           rd32(c->mdp, kIntf1TearSentLine) & 0xffffu);
+    c->demandFailed = true;
+    resumeAutorefreshLocked(c);
+    return false;
+}
+
+static void startFrameLocked(DadaDpu12Ctx *c) {
+    if (!c || !c->mdp || !c->ppDoneBit) return;
+    wr32(c->mdp, kTopIntrClear, c->ppDoneBit);
+    c->frameStartedUs = nowUs();
+    ++c->demandStarts;
+    __atomic_store_n(&c->framePending, 1u, __ATOMIC_RELEASE);
+    __asm__ volatile("dsb sy" ::: "memory");
+    wr32(c->mdp, kCtl0Start, 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static bool pollDoneLocked(DadaDpu12Ctx *c) {
+    if (!c || !c->mdp) return true;
+    if (__atomic_load_n(&c->framePending, __ATOMIC_ACQUIRE) == 0u) return true;
+    if ((rd32(c->mdp, kTopIntrStatus) & c->ppDoneBit) != 0u) {
+        wr32(c->mdp, kTopIntrClear, c->ppDoneBit);
+        __atomic_store_n(&c->framePending, 0u, __ATOMIC_RELEASE);
+        return true;
+    }
+    return false;
+}
+
+static void fallBackToAutoLocked(DadaDpu12Ctx *c, uint32_t flushMask) {
+    if (!c || !c->mdp) return;
+    ++c->demandLost;
+    printf("[dada-dpu12] PINGPONG_DONE timeout (line=%u flush=0x%x starts=%llu): fallback to autorefresh\n",
+           rd32(c->mdp, kIntf1TearSentLine) & 0xffffu, rd32(c->mdp, kCtl0Flush),
+           static_cast<unsigned long long>(c->demandStarts));
+    __atomic_store_n(&c->framePending, 0u, __ATOMIC_RELEASE);
+    c->demand = false;
+    c->demandFailed = true;
+    wr32(c->mdp, kCtl0SwReset, 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uint32_t us = 0u; (rd32(c->mdp, kCtl0SwReset) & 1u) != 0u && us < kResetTimeoutUs; us += 50u) {
+        IODelay(50);
+    }
+    wr32(c->mdp, kCtl0Flush, flushMask);
+    __asm__ volatile("dsb sy" ::: "memory");
+    resumeAutorefreshLocked(c);
+}
+
+static void settleFrameLocked(DadaDpu12Ctx *c, uint32_t flushMask) {
+    if (!c || !c->mdp || !c->demand) return;
+    while (!pollDoneLocked(c)) {
+        if (nowUs() - c->frameStartedUs >= kDoneTimeoutUs) {
+            fallBackToAutoLocked(c, flushMask);
+            return;
+        }
+        IODelay(100);
+    }
+}
+
 // Send a single MIPI DCS write packet over DSI0's internal command FIFO.
 // Caller must hold c->hwLock.
 static int32_t sendDsi0DcsLocked(DadaDpu12Ctx *c, const uint8_t *bytes, uint32_t len,
@@ -225,22 +331,11 @@ static int32_t sendDsi0DcsLocked(DadaDpu12Ctx *c, const uint8_t *bytes, uint32_t
 
     const uint64_t tStart = nowUs();
 
-    // 1. Pause INTF1 command-mode autorefresh so picture DMA finishes cleanly before DCS.
-    const uint32_t teVsSaved = rd32(c->mdp, kIntf1TearVsync);
-    const uint32_t teArSaved = rd32(c->mdp, kIntf1TearAutoref);
-    if (teArSaved & kAutorefreshOn) {
-        c->savedAutoref = teArSaved;
-        wr32(c->mdp, kIntf1TearVsync, teVsSaved & ~kTeConnected);
-        wr32(c->mdp, kIntf1TearAutoref, teArSaved & ~kAutorefreshOn);
-        __asm__ volatile("dsb sy" ::: "memory");
-        unsigned idle = 0;
-        for (uint32_t ms = 0; idle < 2u && ms <= 40u; ++ms) {
-            IOSleep(1);
-            const uint32_t line = rd32(c->mdp, kIntf1TearSentLine) & 0xffffu;
-            idle = (line == 0u || line >= c->height) ? (idle + 1u) : 0u;
-        }
-        wr32(c->mdp, kIntf1TearVsync, teVsSaved | kTeConnected);
-        __asm__ volatile("dsb sy" ::: "memory");
+    // 1. Ensure DSI0 link is quiet before DCS: settle in-flight on-demand frame or pause autorefresh.
+    if (c->demand) {
+        settleFrameLocked(c, 0x3u);
+    } else {
+        (void)pauseAutorefreshLocked(c);
     }
 
     // 2. Wait for DSI0 command-DMA & picture engines to be idle (up to 20 ms).
@@ -252,7 +347,7 @@ static int32_t sendDsi0DcsLocked(DadaDpu12Ctx *c, const uint8_t *bytes, uint32_t
             native_backlight_stats[15] = static_cast<int32_t>(st0);
             native_backlight_stats[9] = -2;
             __atomic_fetch_add(&native_backlight_stats[8], 1, __ATOMIC_RELAXED);
-            if (!keepQuietAfter) resumeAutorefreshLocked(c);
+            if (!keepQuietAfter && !c->demand) resumeAutorefreshLocked(c);
             printf("[dada-bl] dsi0 busy timeout st0=0x%08x cmd=0x%02x\n", st0, bytes[0]);
             return -2;
         }
@@ -274,7 +369,7 @@ static int32_t sendDsi0DcsLocked(DadaDpu12Ctx *c, const uint8_t *bytes, uint32_t
         (sTrig & kTrigDmaMask) != kTrigDmaSw) {
         native_backlight_stats[9] = -3;
         __atomic_fetch_add(&native_backlight_stats[8], 1, __ATOMIC_RELAXED);
-        if (!keepQuietAfter) resumeAutorefreshLocked(c);
+        if (!keepQuietAfter && !c->demand) resumeAutorefreshLocked(c);
         printf("[dada-bl] dsi0 bad state ctrl=0x%x tpg=0x%x trig=0x%x cmd=0x%02x\n",
                sCtrl, sTpg, sTrig, bytes[0]);
         return -3;
@@ -350,7 +445,7 @@ static int32_t sendDsi0DcsLocked(DadaDpu12Ctx *c, const uint8_t *bytes, uint32_t
         __asm__ volatile("dsb sy" ::: "memory");
     }
 
-    if (!keepQuietAfter) {
+    if (!keepQuietAfter && !c->demand) {
         resumeAutorefreshLocked(c);
     }
 
@@ -394,23 +489,42 @@ static void setPanelPowerLocked(DadaDpu12Ctx *c, bool on) {
         IOSleep(20);
         printf("[dada-bl] panel OFF rcBl=%d rcOff=%d savedDbv=%u\n", rcBl, rcOff, c->savedDbv);
     } else {
+        c->demandFailed = false;
         if (!c->panelOff) {
-            // Ensure autorefresh is running even if already marked on.
-            resumeAutorefreshLocked(c);
+            if (!c->demand) resumeAutorefreshLocked(c);
             return;
         }
         const uint8_t dcsOn = 0x29u;
-        const int32_t rcOn = sendDsi0DcsLocked(c, &dcsOn, 1u, /*lowPower=*/false, /*keepQuietAfter=*/false);
+        int32_t rcOn = sendDsi0DcsLocked(c, &dcsOn, 1u, /*lowPower=*/false, /*keepQuietAfter=*/true);
+        if (rcOn != 0) {
+            (void)enableDispCcAhb();
+            IOSleep(15);
+            rcOn = sendDsi0DcsLocked(c, &dcsOn, 1u, /*lowPower=*/false, /*keepQuietAfter=*/true);
+        }
         IOSleep(10);
         const uint32_t targetDbv = (c->savedDbv >= kBlMinDbv) ? c->savedDbv : kBlDefaultDbv;
-        const int32_t rcBl = sendDbvLocked(c, targetDbv, /*keepQuietAfter=*/false);
-        c->panelOff = false;
-        printf("[dada-bl] panel ON rcOn=%d rcBl=%d dbv=%u\n", rcOn, rcBl, targetDbv);
+        const int32_t rcBl = sendDbvLocked(c, targetDbv, /*keepQuietAfter=*/true);
+        if (c->demand) {
+            wr32(c->mdp, kCtl0Flush, 0x3u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            startFrameLocked(c);
+            settleFrameLocked(c, 0x3u);
+        } else {
+            resumeAutorefreshLocked(c);
+        }
+        if (rcOn == 0) {
+            c->panelOff = false;
+        }
+        printf("[dada-bl] panel ON rcOn=%d rcBl=%d dbv=%u demand=%u\n",
+               rcOn, rcBl, targetDbv, c->demand ? 1u : 0u);
     }
 }
 
 static void flipToBootLocked(DadaDpu12Ctx *c) {
     if (!c || !c->mdp) return;
+    if (c->demand) {
+        settleFrameLocked(c, 0x3u);
+    }
     for (uint32_t vig : kVigBase) {
         wr32(c->mdp, vig + kSsppSrc0Addr, c->bootIova);
         wr32(c->mdp, vig + kSsppYStride0, c->bootStride & 0xffffu);
@@ -422,6 +536,10 @@ static void flipToBootLocked(DadaDpu12Ctx *c) {
     __asm__ volatile("dsb sy" ::: "memory");
     wr32(c->mdp, kCtl0Flush, 0x3u);
     __asm__ volatile("dsb sy" ::: "memory");
+    if (c->demand) {
+        c->demand = false;
+        resumeAutorefreshLocked(c);
+    }
 }
 
 static uint32_t dbvToMilliNits(uint32_t dbv) {
@@ -472,6 +590,9 @@ static void backlightAsyncWorker(thread_call_param_t p0, thread_call_param_t) {
         const uint32_t dbv = __atomic_load_n(&c->asyncWantDbv, __ATOMIC_ACQUIRE);
         lockHw(c);
         if (dbv >= kBlMinDbv) c->savedDbv = dbv;
+        if (c->panelOff && !c->panelBlanked && dbv >= kBlMinDbv) {
+            setPanelPowerLocked(c, true);
+        }
         if (!c->panelOff && dbv != c->currentDbv) {
             const int32_t rc = sendDbvLocked(c, dbv, /*keepQuietAfter=*/false);
             const uint32_t n = c->blLogCount++;
@@ -663,15 +784,31 @@ static bool dpuStart(void *opaque, uint32_t width, uint32_t height, uint32_t hz)
         c->lastFormat = curFmt;
     }
     if (curAr & kAutorefreshOn) c->savedAutoref = curAr;
+    const uint32_t pingpong = rd32(c->mdp, kIntf1Mux) & 0xfu;
+    const uint32_t teEn = rd32(c->mdp, kIntf1TearCheckEn);
+    unsigned onDemandArg = 1u;
+    PE_parse_boot_argn("dpu-cmd-ondemand", &onDemandArg, sizeof(onDemandArg));
+    c->demand = false;
+    c->demandFailed = false;
+    __atomic_store_n(&c->framePending, 0u, __ATOMIC_RELEASE);
+    if (onDemandArg != 0u && (teEn & 1u) != 0u && pingpong <= 3u) {
+        c->ppDoneBit = 1u << (8u + pingpong);
+        c->demandCapable = true;
+        wr32(c->mdp, kIntf1TearIrqLine, c->height + 1u);
+        __asm__ volatile("dsb sy" ::: "memory");
+    } else {
+        c->ppDoneBit = 0u;
+        c->demandCapable = false;
+    }
     c->active = true;
     c->panelBlanked = false;
     c->panelOff = false;
     native_dpu9_stats[0] = 1;
     native_dpu9_stats[1] = static_cast<int32_t>(c->hz);
     startBacklightService(c);
-    printf("[dada-dpu12] started %ux%u@%uHz boot=0x%08x str=%u fmt=0x%08x fc=%u dsi0=%u\n",
+    printf("[dada-dpu12] started %ux%u@%uHz boot=0x%08x str=%u fmt=0x%08x fc=%u dsi0=%u pp=%u te_en=0x%x ondemand=%u\n",
            c->width, c->height, c->hz, c->bootIova, c->bootStride, c->bootFormat,
-           rd32(c->mdp, kIntf1FrameCnt), c->dsi0 ? 1u : 0u);
+           rd32(c->mdp, kIntf1FrameCnt), c->dsi0 ? 1u : 0u, pingpong, teEn, c->demandCapable ? 1u : 0u);
     return true;
 }
 
@@ -726,9 +863,31 @@ static bool dpuPresent(void *opaque, const native_dpu::LayerDesc *layers, uint32
     const uint32_t wantFmt = isBoot ? c->bootFormat : (isFp16 ? kFmtFp16Hw : kFmtBgraHw);
     const uint32_t wantUnpk = isBoot ? c->bootUnpack : (isFp16 ? kUnpkFp16Hw : kUnpkBgraHw);
 
+    // Ensure Adreno 830 has finished rendering this surface before DPU 12 scans it out (prevents Metal flicker).
+    if (!isBoot && &native_adreno_wait_display_idle) {
+        native_adreno_wait_display_idle(50000u);
+    }
+
     lockHw(c);
     if (c->panelOff) {
         setPanelPowerLocked(c, true);
+    }
+    // Prepare command-mode link before programming VIG0/VIG1 (DpuCommand.h:prepare()):
+    // - In on-demand mode, wait for the previous CTL_START frame's PINGPONG_DONE so DPU is idle.
+    // - On the first compositor frame, pause INTF1 autorefresh and switch into on-demand mode.
+    // - In automatic fallback mode, wait up to one 120Hz frame for CTL0_FLUSH to clear.
+    if (c->demand) {
+        settleFrameLocked(c, 0x3u);
+    } else if (!isBoot && c->demandCapable && !c->demandFailed) {
+        if (pauseAutorefreshLocked(c)) {
+            c->demand = true;
+            printf("[dada-dpu12] entered on-demand command mode (ppDone=0x%x)\n", c->ppDoneBit);
+        }
+    } else if ((rd32(c->mdp, kCtl0Flush) & 0x3u) != 0u) {
+        const uint64_t tWait = nowUs();
+        while ((rd32(c->mdp, kCtl0Flush) & 0x3u) != 0u && (nowUs() - tWait) < 9000ULL) {
+            IODelay(100);
+        }
     }
     for (uint32_t vig : kVigBase) {
         wr32(c->mdp, vig + kSsppSrc0Addr, iova);
@@ -742,9 +901,27 @@ static bool dpuPresent(void *opaque, const native_dpu::LayerDesc *layers, uint32
     }
     c->lastFormat = wantFmt;
     c->lastUnpack = wantUnpk;
+    if (!isBoot && l.surface.first != 0ULL) {
+        c->pendingSurface = l.surface;
+        __atomic_store_n(&c->pendingKey, l.surface.first, __ATOMIC_RELEASE);
+    } else {
+        c->pendingSurface = {};
+        __atomic_store_n(&c->pendingKey, 0ULL, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&c->reservedKey, 0ULL, __ATOMIC_RELEASE);
     __asm__ volatile("dsb sy" ::: "memory");
     wr32(c->mdp, kCtl0Flush, 0x3u);
     __asm__ volatile("dsb sy" ::: "memory");
+    // Commit command-mode frame (DpuCommand.h:commit()):
+    // boot FB returns to automatic refresh; compositor frames trigger a single CTL0_START.
+    if (c->demand) {
+        if (isBoot) {
+            c->demand = false;
+            resumeAutorefreshLocked(c);
+        } else {
+            startFrameLocked(c);
+        }
+    }
     unlockHw(c);
 
     __atomic_fetch_add(&native_dpu9_stats[2], 1, __ATOMIC_RELAXED);
@@ -775,7 +952,44 @@ static bool dpuBlank(void *opaque, bool blankOn) {
 static bool dpuPollLatched(void *opaque, uint64_t *outConfirmAbs) {
     auto *c = static_cast<DadaDpu12Ctx *>(opaque);
     if (!c || !c->active || !c->mdp) return true;
-    const bool latched = (rd32(c->mdp, kCtl0Flush) & 0x3u) == 0u;
+    bool latched = false;
+    if (c->demand) {
+        if (__atomic_load_n(&c->framePending, __ATOMIC_ACQUIRE) != 0u) {
+            if ((rd32(c->mdp, kTopIntrStatus) & c->ppDoneBit) == 0u &&
+                (nowUs() - c->frameStartedUs) < kDoneTimeoutUs) {
+                return false;
+            }
+            lockHw(c);
+            if (c->demand && __atomic_load_n(&c->framePending, __ATOMIC_ACQUIRE) != 0u) {
+                if (!pollDoneLocked(c)) {
+                    if (nowUs() - c->frameStartedUs >= kDoneTimeoutUs) {
+                        fallBackToAutoLocked(c, 0x3u);
+                    } else {
+                        unlockHw(c);
+                        return false;
+                    }
+                }
+            }
+            if (__atomic_load_n(&c->pendingKey, __ATOMIC_ACQUIRE) != 0ULL) {
+                c->activeSurface = c->pendingSurface;
+                c->pendingSurface = {};
+                __atomic_store_n(&c->activeKey, c->activeSurface.first, __ATOMIC_RELEASE);
+                __atomic_store_n(&c->pendingKey, 0ULL, __ATOMIC_RELEASE);
+            }
+            unlockHw(c);
+        }
+        latched = true;
+    } else {
+        latched = (rd32(c->mdp, kCtl0Flush) & 0x3u) == 0u;
+        if (latched && __atomic_load_n(&c->pendingKey, __ATOMIC_ACQUIRE) != 0ULL) {
+            lockHw(c);
+            c->activeSurface = c->pendingSurface;
+            c->pendingSurface = {};
+            __atomic_store_n(&c->activeKey, c->activeSurface.first, __ATOMIC_RELEASE);
+            __atomic_store_n(&c->pendingKey, 0ULL, __ATOMIC_RELEASE);
+            unlockHw(c);
+        }
+    }
     if (latched) {
         __atomic_fetch_add(&native_dpu9_stats[3], 1, __ATOMIC_RELAXED);
         if (outConfirmAbs) clock_get_uptime(outConfirmAbs);
@@ -789,7 +1003,7 @@ static bool dpuQuerySurfaceFences(void *opaque, const native_dpu::SurfaceKey *ke
     (void)keys;
     (void)count;
     if (&native_adreno_wait_display_idle) {
-        native_adreno_wait_display_idle(15000u);
+        native_adreno_wait_display_idle(50000u);
     }
     static volatile uint32_t sSeq = 0;
     const uint32_t v = __atomic_add_fetch(&sSeq, 1u, __ATOMIC_RELAXED);
@@ -799,9 +1013,67 @@ static bool dpuQuerySurfaceFences(void *opaque, const native_dpu::SurfaceKey *ke
     return true;
 }
 
+static bool dpuScanoutBusy(void *opaque, uint64_t surfaceKey) {
+    auto *c = static_cast<DadaDpu12Ctx *>(opaque);
+    if (!c || !c->active || surfaceKey == 0ULL) return false;
+    // Refresh latch state if hardware already finished the pending transfer.
+    if (__atomic_load_n(&c->pendingKey, __ATOMIC_ACQUIRE) != 0ULL && c->mdp) {
+        const bool hwDone = c->demand
+            ? (__atomic_load_n(&c->framePending, __ATOMIC_ACQUIRE) == 0u ||
+               (rd32(c->mdp, kTopIntrStatus) & c->ppDoneBit) != 0u)
+            : ((rd32(c->mdp, kCtl0Flush) & 0x3u) == 0u);
+        if (hwDone) {
+            (void)dpuPollLatched(opaque, nullptr);
+        }
+    }
+    // In on-demand mode, once PINGPONG_DONE fires, panel GRAM holds the image and DPU
+    // is no longer reading activeSurface from DRAM — only pending/reserved surfaces are busy.
+    if (c->demand && __atomic_load_n(&c->framePending, __ATOMIC_ACQUIRE) == 0u) {
+        return surfaceKey == __atomic_load_n(&c->reservedKey, __ATOMIC_ACQUIRE);
+    }
+    return surfaceKey == __atomic_load_n(&c->activeKey, __ATOMIC_ACQUIRE) ||
+           surfaceKey == __atomic_load_n(&c->pendingKey, __ATOMIC_ACQUIRE) ||
+           surfaceKey == __atomic_load_n(&c->reservedKey, __ATOMIC_ACQUIRE);
+}
+
+static void dpuScanoutReleased(void *opaque) {
+    auto *c = static_cast<DadaDpu12Ctx *>(opaque);
+    if (!c) return;
+    __atomic_store_n(&c->activeKey, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->pendingKey, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->reservedKey, 0ULL, __ATOMIC_RELEASE);
+}
+
+static uint32_t dpuActiveScanoutKeys(void *opaque, native_dpu::SurfaceKey *outKeys, uint32_t maxKeys) {
+    auto *c = static_cast<DadaDpu12Ctx *>(opaque);
+    if (!c || !c->active || !outKeys || maxKeys == 0u) return 0u;
+    lockHw(c);
+    uint32_t n = 0u;
+    if (c->activeSurface.first != 0ULL && n < maxKeys) outKeys[n++] = c->activeSurface;
+    if (c->pendingSurface.first != 0ULL && c->pendingSurface.first != c->activeSurface.first && n < maxKeys) {
+        outKeys[n++] = c->pendingSurface;
+    }
+    unlockHw(c);
+    return n;
+}
+
+static void dpuReserveScanout(void *opaque, const native_dpu::SurfaceKey *keys, uint32_t count) {
+    auto *c = static_cast<DadaDpu12Ctx *>(opaque);
+    if (!c || !c->active) return;
+    if (keys && count > 0u && keys[0].first != 0ULL) {
+        c->reservedSurface = keys[0];
+        __atomic_store_n(&c->reservedKey, keys[0].first, __ATOMIC_RELEASE);
+    } else {
+        c->reservedSurface = {};
+        __atomic_store_n(&c->reservedKey, 0ULL, __ATOMIC_RELEASE);
+    }
+}
+
 static uint32_t dpuFrameCounter(void *opaque) {
     auto *c = static_cast<DadaDpu12Ctx *>(opaque);
     if (!c || !c->active || !c->mdp) return 0u;
+    // In on-demand mode, dpuPollLatched() tracks exact PINGPONG_DONE completion directly.
+    if (c->demand) return 0u;
     return rd32(c->mdp, kIntf1FrameCnt);
 }
 
@@ -823,15 +1095,15 @@ static NativeDpuBackendOps gDadaDpu12Ops = {
     dpuBlank,
     dpuPollLatched,
     dpuQuerySurfaceFences,
-    nullptr, // scanoutBusy
-    nullptr, // scanoutReleased
-    nullptr, // activeScanoutKeys
+    dpuScanoutBusy,
+    dpuScanoutReleased,
+    dpuActiveScanoutKeys,
     nullptr, // setRefreshRate
     dpuGetRefreshRate,
     nullptr, // scheduleVfpDcs
     nullptr, // presentWithBackground
     dpuFrameCounter,
-    nullptr, // reserveScanout
+    dpuReserveScanout,
     0u,      // internalSlotMask
     1u,      // defaultMaxLayers (strictly 1 layer: backboardd composites into 1 RGhA surface)
 };
@@ -854,9 +1126,13 @@ extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16) {
         c->savedDbv = dbv;
     }
     if (c->panelOff) {
-        // Remember requested brightness; unlock/wake will restore it after DCS 0x29.
-        unlockHw(c);
-        return 0;
+        if (!c->panelBlanked && dbv >= kBlMinDbv) {
+            setPanelPowerLocked(c, true);
+        } else {
+            // Remember requested brightness; unlock/wake will restore it after DCS 0x29.
+            unlockHw(c);
+            return 0;
+        }
     }
     if (dbv == c->currentDbv) {
         unlockHw(c);

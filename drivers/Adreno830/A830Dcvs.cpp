@@ -12,6 +12,7 @@ __attribute__((weak)) volatile uint32_t pagani_input_touch_events;
 /* The display's power as PaganiPanel publishes it from the display's power callback (bit 0: off; the count of changes above
  * it), read by the screen rule of A830PowerState (pagani-screenoff bit 1) only. Weak and zero (on) without the panel driver. */
 __attribute__((weak)) volatile uint32_t pagani_screen_state;
+void native_adreno_wait_display_idle(uint32_t timeout_us);
 }
 
 namespace {
@@ -468,6 +469,9 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
         const uint32_t ddr=bus<table_.ddrLevels?table_.ddrKbps[bus]:0;
         bw=abQuantize(uint32_t(uint64_t(ddr)*A830_DDR_CHANNELS*busyPermille/1000),table_.ddrKbps[table_.ddrLevels-1])|bus;
     }
+    // K90 s6g-r3 fix: drain in-flight GPU batches before sending a GMU HFI frequency/bus change
+    // so Adreno 830 never switches GX clock mid-draw (which causes dynamic UI/Metal flickering).
+    native_adreno_wait_display_idle(50000u);
     power_->lock();
     IOReturn result=A830ReturnNotResponding;
     /* Under the mutex no power transition runs; only an Active GMU takes a vote (asleep: target recorded above). */
