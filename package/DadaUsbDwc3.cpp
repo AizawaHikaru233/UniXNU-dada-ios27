@@ -23,6 +23,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 
@@ -744,6 +745,37 @@ OSDefineMetaClassAndStructors(DadaDwc3Xdci, AppleUSBXDCI)
 
 static DadaDwc3Xdci *gController;
 static DadaDwc3Nub *gDeviceNub;
+static thread_call_t gHotplugCall;
+static bool gHadActiveSession;
+static uint32_t gHotplugCycles;
+
+static void usbHotplugPoll(thread_call_param_t, thread_call_param_t) {
+    if (gController && gGlobals.va) {
+        const uint32_t dsts = gGlobals.va[0x70c / 4];
+        const uint32_t lnk = (dsts >> 18) & 0xFu;
+        const uint64_t now = mach_continuous_time();
+        const uint64_t last = gLastUsbIrqTicks;
+        uint64_t deltaNs = 0;
+        if (last && now > last) absolutetime_to_nanoseconds(now - last, &deltaNs);
+        if (lnk == 0u && native_usb_stats[11] > 50u && deltaNs < 3ULL * 1000000000ULL) {
+            gHadActiveSession = true;
+        } else if (gHadActiveSession && deltaNs >= 5ULL * 1000000000ULL &&
+                   (lnk == 3u || lnk == 4u || lnk == 5u)) {
+            gHadActiveSession = false;
+            ++gHotplugCycles;
+            IOLog("DadaUsbDwc3: host disconnect detected (lnk=%u, cycle=%u) -> re-arming XDCI\n",
+                  lnk, gHotplugCycles);
+            (void)gController->cable(false);
+            IOSleep(200);
+            (void)gController->cable(true);
+        }
+    }
+    if (gHotplugCall) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(gHotplugCall, deadline);
+    }
+}
 
 extern "C" bool dada_dwc3_bring_up(void) {
     return bringUp();
@@ -803,6 +835,16 @@ extern "C" void dada_dwc3_publish(void) {
         // Announce USBHost cable to IOResources so configd USBDeviceConfiguration & lockdownd launch.
         IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
         native_usb_stats[20] = static_cast<uint32_t>(controller->cable(true));
+        unsigned hotplug = 1u;
+        PE_parse_boot_argn("usb-hotplug", &hotplug, sizeof hotplug);
+        if (hotplug && !gHotplugCall) {
+            gHotplugCall = thread_call_allocate(usbHotplugPoll, nullptr);
+            if (gHotplugCall) {
+                uint64_t deadline = 0;
+                clock_interval_to_deadline(4000, kMillisecondScale, &deadline);
+                thread_call_enter_delayed(gHotplugCall, deadline);
+            }
+        }
         stage(12);
     } while (false);
 }

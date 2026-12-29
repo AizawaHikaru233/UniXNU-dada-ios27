@@ -36,11 +36,12 @@
 | 显示 | `package/DadaDpu12Backend.cpp`、`package/LegacyDisplayProbe.cpp`、`package/DadaDpuSurvey.cpp` | SM8750 DPU 12.0 扫描输出（`dpu=2 dpu-scanout=2 vsync=120 ca-triple-buffer=1`）、MIPI DSI0 DCS 背光/锁屏控制（`0x51`/`0x28`/`0x29`）与按需命令模式同步 |
 | GPU 与 Metal | `drivers/TurnipAdreno830`、`drivers/Adreno830`、`package/PaganiGpuBoard.cpp`、`scripts/build-dada-turnip830.py`、`scripts/build-dada-a830-metal.py` | Adreno 830（`0x44050001`），GMU DCVS 最高 734 MHz，TurnipMetal / `NativeAdrenoMetal.bundle`（`gpu.addon` + `owner-trust.bundle`） |
 | 触控与按键 | `package/DadaSynapticsTouch.cpp`、`drivers/ShengHidInput`、`package/DadaButtonProbe.cpp`、`package/DadaHidButtons.cpp` | Synaptics S3910P TouchComm SPI 触控（`1200x2670`）、PMIC 按键（`hold`、`voldown`、`volup`），接入 V57AP `IOHIDFamily` |
-| USB | `package/DadaUsbDwc3.cpp`、`package/DadaUsbProbe.cpp`、`scripts/build-dada-usb-27.py` | SM8750 DWC3 USB 从模式（`AppleUSBXDCI` + `AppleUSBDeviceMux` / `usbmuxd`） |
+| USB 与远控 | `package/DadaUsbDwc3.cpp`、`package/DadaUsbProbe.cpp`、`scripts/build-dada-usb-27.py`、`tools/dadaremote/` | SM8750 DWC3 USB 从模式（`AppleUSBXDCI` + `usbmuxd`）含热插拔自恢复看门狗（`usb-hotplug=1`），以及 `dada-remoted`（`K90M` v1 实时扫描输出投屏、HID 触控、root 终端、文件传输、一键进 fastboot） |
 | Wi-Fi | `drivers/DadaWifi` | WCN7860（`17cb:110e`）PCIe0 + SMMU + MHI/QMI/WMI，BSD `en0`（`IO80211Interface`），内核态 WPA/WPA2-Personal 握手与 IPv4 DHCP（`sm8750-wifi=8`） |
-| 电池与温控 | `package/DadaBatteryThermal.cpp` | TI BQ27Z561 电量计（I2C `0x55`，GPIO 52/53）发布 `AppleSmartBattery` + 高通 TSENS0..3 v2 温度监控 |
-| KeyStore 与 Apple 服务 | `package/KeyStoreProbe.cpp`、`patches/xnu/dada-apple-auth-inject.patch`、`patches/xnu/dada-staged-apps-union.patch` | `AppleKeyStoreState`（`aks-data-identity=2`）、`AppleAuthStore` 48 守护进程注入（`unixnu-anisetted`）、`/Applications` 联合挂载（`staged-apps=1`） |
-| 蓝牙 / 音频 / 基带 | 尚未实现 | 仅存在 `package/BluetoothFirmware.{c,h}` 固件辅助代码；音频与蜂窝基带尚未适配 |
+| 电池与温控 | `package/DadaBatteryThermal.cpp` | TI BQ27Z561 电量计（I2C `0x55`，GPIO 52/53）+ USB VBUS 外接电源状态发布 `AppleSmartBattery` + 高通 TSENS0..3 v2 温度监控 |
+| KeyStore 与 Apple 服务 | `package/KeyStoreProbe.cpp`、`patches/xnu/dada-apple-auth-inject.patch`、`patches/xnu/dada-staged-apps-union.patch` | `AppleKeyStoreState`（`aks-data-identity=2`）、`AppleAuthStore` 48 守护进程注入（`unixnu-anisetted` + `unixnu-sapd`）、`/Applications` 联合挂载（`staged-apps=1`） |
+| 蜂窝基带（开发中） | `drivers/DadaBaseband/`、`scripts/build-dada-baseband-27.py`、`docs/BASEBAND-SM8750.md` | SM8750 X80 MPSS + IPA v5.5 / GSI 3.0 硬件映射、双分区 UFS（`modemfirmware_a/b` + `modem_a/b`）与纯内存影子 RMTFS 适配器，对接 `QcomSdx70Baseband`（`Mav25` / 双卡 DSDS，`dada-baseband=1` 可选开启） |
+| 蓝牙 / 音频 | 尚未实现 | 仅存在 `package/BluetoothFirmware.{c,h}` 固件辅助代码；音频尚未适配 |
 
 ## 选用的组件
 

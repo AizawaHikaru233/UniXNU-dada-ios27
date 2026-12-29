@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Xiaomi 15 (dada / SM8750) board integration for QcomSdx70Baseband (X80 MPSS +
+ * IPA v5.5 / GSI 3.0 + Dual-SIM DSDS + iOS 27 V57AP Mav25 CommCenter bridge).
+ *
+ * Opt-in via kernel boot-arg `dada-baseband=1` so the daily-driver Wi-Fi/Metal
+ * boot path remains untouched unless explicitly enabled.
+ */
+#include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+
+#include "AppsSmmuLock.h"
+#include "DadaBasebandMap.h"
+#include "QcomSdx70Baseband.h"
+
+extern "C" bool dada_baseband_storage_init(struct qcom_sdx70_config *cfg);
+
+namespace {
+
+bool gStarted = false;
+
+bool dadaSmmuLock(void *) {
+    return apps_smmu_lock();
+}
+
+void dadaSmmuUnlock(void *) {
+    apps_smmu_unlock();
+}
+
+} /* namespace */
+
+extern "C" void dada_baseband_probe(void) {
+    if (gStarted) return;
+    unsigned enable = 0;
+    PE_parse_boot_argn("dada-baseband", &enable, sizeof(enable));
+    if (!enable) {
+        IOLog("DadaBaseband: disabled (pass dada-baseband=1 to enable SM8750 MPSS/DSDS)\n");
+        return;
+    }
+
+    qcom_sdx70_baseband_static_init();
+
+    struct qcom_sdx70_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    if (!dada_baseband_storage_init(&cfg)) {
+        IOLog("DadaBaseband: UFS modemfirmware/modem partitions not ready\n");
+        return;
+    }
+    cfg.smmu.lock = dadaSmmuLock;
+    cfg.smmu.unlock = dadaSmmuUnlock;
+    cfg.smmu_output_bits = 0u; /* auto-detect from APPS SMMU IDR2 */
+    cfg.cbs_chip_id = DADA_BB_CBS_CHIP_ID;
+    cfg.enable_ims_sim2 = true;
+    cfg.enable_wan = (enable >= 2u); /* dada-baseband=1: control/DSDS only; =2: +IPA WAN */
+
+    gStarted = true;
+    const int rc = qcom_sdx70_start(&cfg);
+    IOLog("DadaBaseband: qcom_sdx70_start(mode=%u, chip=0x%08x) -> rc=%d\n",
+          enable, cfg.cbs_chip_id, rc);
+}

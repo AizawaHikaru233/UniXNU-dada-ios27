@@ -36,11 +36,12 @@ Status reflects the current source tree and commit history in this repository. S
 | Display | `package/DadaDpu12Backend.cpp`, `package/LegacyDisplayProbe.cpp`, `package/DadaDpuSurvey.cpp` | SM8750 DPU 12.0 scanout (`dpu=2 dpu-scanout=2 vsync=120 ca-triple-buffer=1`), MIPI DSI0 DCS backlight/power (`0x51`/`0x28`/`0x29`) and on-demand command sync |
 | GPU & Metal | `drivers/TurnipAdreno830`, `drivers/Adreno830`, `package/PaganiGpuBoard.cpp`, `scripts/build-dada-turnip830.py`, `scripts/build-dada-a830-metal.py` | Adreno 830 (`0x44050001`), GMU DCVS up to 734 MHz, TurnipMetal / `NativeAdrenoMetal.bundle` (`gpu.addon` + `owner-trust.bundle`) |
 | Touch & Buttons | `package/DadaSynapticsTouch.cpp`, `drivers/ShengHidInput`, `package/DadaButtonProbe.cpp`, `package/DadaHidButtons.cpp` | Synaptics S3910P TouchComm SPI digitizer (`1200x2670`), PMIC buttons (`hold`, `voldown`, `volup`) via V57AP `IOHIDFamily` |
-| USB | `package/DadaUsbDwc3.cpp`, `package/DadaUsbProbe.cpp`, `scripts/build-dada-usb-27.py` | SM8750 DWC3 USB Device Mode (`AppleUSBXDCI` + `AppleUSBDeviceMux` / `usbmuxd`) |
+| USB & Remote | `package/DadaUsbDwc3.cpp`, `package/DadaUsbProbe.cpp`, `scripts/build-dada-usb-27.py`, `tools/dadaremote/` | SM8750 DWC3 USB Device Mode (`AppleUSBXDCI` + `usbmuxd`) with hot-replug watchdog (`usb-hotplug=1`), plus `dada-remoted` (`K90M` v1 live scanout mirror, HID touch, root console, file transfer, 1-click fastboot) |
 | Wi-Fi | `drivers/DadaWifi` | WCN7860 (`17cb:110e`) PCIe0 + SMMU + MHI/QMI/WMI, BSD `en0` (`IO80211Interface`), in-kernel WPA/WPA2-Personal handshake and IPv4 DHCP (`sm8750-wifi=8`) |
-| Battery & Thermal | `package/DadaBatteryThermal.cpp` | TI BQ27Z561 fuel gauge (I2C `0x55`, GPIO 52/53) publishing `AppleSmartBattery` + Qualcomm TSENS0..3 v2 thermal monitor |
-| KeyStore & Apple Services | `package/KeyStoreProbe.cpp`, `patches/xnu/dada-apple-auth-inject.patch`, `patches/xnu/dada-staged-apps-union.patch` | `AppleKeyStoreState` (`aks-data-identity=2`), `AppleAuthStore` 48-daemon injection (`unixnu-anisetted`), `/Applications` union mount (`staged-apps=1`) |
-| Bluetooth / Audio / Cellular | Not implemented | `package/BluetoothFirmware.{c,h}` exists as firmware helper only; audio and cellular modem bring-up are not implemented |
+| Battery & Thermal | `package/DadaBatteryThermal.cpp` | TI BQ27Z561 fuel gauge (I2C `0x55`, GPIO 52/53) + USB VBUS status publishing `AppleSmartBattery`, plus Qualcomm TSENS0..3 v2 thermal monitor |
+| KeyStore & Apple Services | `package/KeyStoreProbe.cpp`, `patches/xnu/dada-apple-auth-inject.patch`, `patches/xnu/dada-staged-apps-union.patch` | `AppleKeyStoreState` (`aks-data-identity=2`), `AppleAuthStore` 48-daemon injection (`unixnu-anisetted` + `unixnu-sapd`), `/Applications` union mount (`staged-apps=1`) |
+| Cellular Baseband (WIP) | `drivers/DadaBaseband/`, `scripts/build-dada-baseband-27.py`, `docs/BASEBAND-SM8750.md` | SM8750 X80 MPSS + IPA v5.5 / GSI 3.0 hardware map, dual-partition UFS (`modemfirmware_a/b` + `modem_a/b`) & RAM-shadowed RMTFS adapter for `QcomSdx70Baseband` (`Mav25` / DSDS, opt-in `dada-baseband=1`) |
+| Bluetooth / Audio | Not implemented | `package/BluetoothFirmware.{c,h}` exists as firmware helper only; audio bring-up is not implemented |
 
 ## Components
 
