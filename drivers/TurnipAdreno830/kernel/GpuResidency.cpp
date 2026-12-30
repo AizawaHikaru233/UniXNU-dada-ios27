@@ -4,7 +4,7 @@
 #include <IOKit/IOLib.h>
 
 namespace {
-enum : uint32_t {IdleTicks=2};                         /* a surface unused for a whole tick */
+enum : uint32_t {IdleTicks=30};                        /* keep interactive UI surfaces wired for 30s instead of churning every 2s */
 constexpr GpuAccess kSharedPages={ArmSmmu4KRead|ArmSmmu4KWrite,true};
 constexpr uint64_t pageUp(uint64_t bytes) {return (bytes+GpuPageSize-1)&~uint64_t(GpuPageSize-1);}
 }
@@ -306,6 +306,7 @@ IOReturn GpuDevice::pin(GpuSurface *s)
 {
     IOReturn status=s->memory.wire();
     if(!status && (status=config_.space->map(&s->range,s->memory,kSharedPages)))s->memory.unwire();
+    if(!status && s->memory.spanCount()>0)s->first_pa=s->memory.spans()[0].physical;
     return status;
 }
 void GpuDevice::unpin(GpuSurface *s)
@@ -343,6 +344,54 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
         written=s->written;written.timeline->retain();
     }
     const IOReturn status=waitMoment(written,deadline,run);
+    written.timeline->release();
+    return status;
+}
+bool GpuDevice::querySurfaceFenceByPhys(uint64_t firstPa,uint32_t *outIssued,uint32_t *outRetired,GpuRun *outRun)
+{
+    if(!started_ || lost() || !firstPa)return false;
+    scheduler_.complete();
+    GpuMoment written;
+    {
+        GpuHeld held(lock_);
+        const GpuSurface *s=surfaces_;
+        while(s) {
+            uint64_t pa=s->first_pa;
+            if(!pa && s->memory.wired() && s->memory.spanCount()>0)pa=s->memory.spans()[0].physical;
+            if(pa==firstPa)break;
+            s=s->next;
+        }
+        if(!s || !s->written.timeline)return false;
+        written=s->written;written.timeline->retain();
+    }
+    const uint64_t target=written.value;
+    const uint64_t reached=written.timeline->reached();
+    if(outIssued)*outIssued=uint32_t(target);
+    if(outRetired)*outRetired=uint32_t(reached);
+    if(outRun && reached>=target) {
+        GpuRun last{};
+        if(scheduler_.ran(written,&last) && last.done>outRun->done)*outRun=last;
+    }
+    written.timeline->release();
+    return true;
+}
+IOReturn GpuDevice::waitSurfaceByPhys(uint64_t firstPa,uint64_t deadline,GpuRun *outRun)
+{
+    if(!started_ || lost() || !firstPa)return kIOReturnSuccess;
+    GpuMoment written;
+    {
+        GpuHeld held(lock_);
+        const GpuSurface *s=surfaces_;
+        while(s) {
+            uint64_t pa=s->first_pa;
+            if(!pa && s->memory.wired() && s->memory.spanCount()>0)pa=s->memory.spans()[0].physical;
+            if(pa==firstPa)break;
+            s=s->next;
+        }
+        if(!s || !s->written.timeline)return kIOReturnSuccess;
+        written=s->written;written.timeline->retain();
+    }
+    const IOReturn status=waitMoment(written,deadline,outRun);
     written.timeline->release();
     return status;
 }

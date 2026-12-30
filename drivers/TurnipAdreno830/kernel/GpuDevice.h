@@ -62,6 +62,7 @@ struct GpuSurface {
     bool for_render_server=false;                      /* it asked for them, too */
     uint32_t idle_since=0;                             /* the tick its last job ended in */
     uint64_t asked=0;                                  /* when its pages were asked for */
+    uint64_t first_pa=0;                               /* first physical page address for display fence lookup */
     GpuSurface *next_asked=nullptr;
     GpuMoment written;                                 /* the newest write in the line, by any process */
     GpuSurface *next=nullptr;
@@ -131,9 +132,27 @@ public:
     /* For the other drivers: returns once the GPU's last write of the surface, of those submitted by now, is done. surface: or
      * its watch. run becomes that write's when it ended later than the run there. */
     IOReturn waitSurface(const void *surface,uint64_t deadline,GpuRun *run);
+    /* Non-blocking per-surface fence query by first physical page address (for DPU direct scanout). */
+    bool querySurfaceFenceByPhys(uint64_t firstPa,uint32_t *outIssued,uint32_t *outRetired,GpuRun *outRun);
+    /* IRQ-sleeping per-surface wait by first physical page address (replaces full-GPU busy-spin). */
+    IOReturn waitSurfaceByPhys(uint64_t firstPa,uint64_t deadline,GpuRun *outRun);
+    /* Register a primary-IRQ-safe wake callback notified when GPU fences complete. */
+    void registerDisplayWake(void (*cb)(void *),void *ctx)
+    {
+        __atomic_store_n(&display_wake_cb_,nullptr,__ATOMIC_RELEASE);
+        __atomic_store_n(&display_wake_ctx_,ctx,__ATOMIC_RELEASE);
+        __atomic_store_n(&display_wake_cb_,cb,__ATOMIC_RELEASE);
+    }
 
     /* The fence interrupt. */
-    void completed() {if(started_)scheduler_.complete();}
+    void completed()
+    {
+        if(!started_)return;
+        if(scheduler_.complete()) {
+            void (*cb)(void *)=__atomic_load_n(&display_wake_cb_,__ATOMIC_ACQUIRE);
+            if(cb)cb(__atomic_load_n(&display_wake_ctx_,__ATOMIC_ACQUIRE));
+        }
+    }
     /* Soon after it, on a thread: references go, waiting jobs get their turn. */
     void retired();
     /* Wait until currently running/pending GPU jobs finish (up to timeout_us) before DPU scanout. */
@@ -187,6 +206,8 @@ private:
     int64_t clock_drift_=0;                            /* what the last pair changed */
     uint32_t clocks_=0;                                /* pairs so far */
     bool started_=false,lost_=false;
+    void (*display_wake_cb_)(void *)=nullptr;
+    void *display_wake_ctx_=nullptr;
 
     GpuConnection *buried_=nullptr;                    /* unreferenced, to be freed outside lock_ */
 

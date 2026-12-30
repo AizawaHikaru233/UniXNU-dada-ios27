@@ -30,6 +30,15 @@
 extern "C" {
 void qcom_dpu9_fuxi_backend_probe(void);
 void native_adreno_wait_display_idle(uint32_t timeout_us) __attribute__((weak_import));
+bool dada_turnip_query_surface_fence(uint64_t first_pa, uint32_t *issued, uint32_t *retired) __attribute__((weak_import));
+void dada_turnip_wait_surface_phys(uint64_t first_pa, uint32_t timeout_us) __attribute__((weak_import));
+void dada_turnip_take_frame_prof(uint64_t *n, uint64_t *minUs, uint64_t *avgUs, uint64_t *maxUs, uint64_t *over8) __attribute__((weak_import));
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled) __attribute__((weak_import));
+int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
+void sheng_dpu_vblank_arm(bool enable);
+uint64_t sheng_dpu_vblank_last_abs(void);
 bool native_dpu_ubwc_companion_matches(uint64_t anchorPa, IOMemoryDescriptor *compMem, bool wasActive);
 int32_t qcom_dsi_backlight_set_level(int32_t level_q16);
 void qcom_dsi_backlight_display_power(bool on);
@@ -49,8 +58,11 @@ namespace {
 constexpr uint64_t kDispCcBase      = 0x0af00000ULL;
 constexpr uint32_t kCcMdssGdsc      = 0x9000u;
 constexpr uint32_t kCcAhb           = 0x80b0u;
-constexpr uint64_t kMdpBase         = 0x0ae01000ULL;
-constexpr uint32_t kMdpBytes        = 0x93000u;
+constexpr uint64_t kMdssBase        = 0x0ae00000ULL;
+constexpr uint32_t kMdssBytes       = 0x94000u;
+constexpr uint32_t kMdssIntrStatus  = 0x010u;
+constexpr uint32_t kMdssIntrMdp     = 1u << 0;
+constexpr uint32_t kSpiMdssIntid    = 32u + 83u; // GIC SPI 83 (0x53), level-high
 constexpr uint64_t kDsi0Base        = 0x0ae94000ULL;
 constexpr uint32_t kDsi0Bytes       = 0x1000u;
 
@@ -59,6 +71,7 @@ constexpr uint32_t kSsppSrc0Addr    = 0x14u;
 constexpr uint32_t kSsppYStride0    = 0x24u;
 constexpr uint32_t kSsppSrcFormat   = 0x30u;
 constexpr uint32_t kSsppUnpack      = 0x34u;
+constexpr uint32_t kTopIntrEn       = 0x010u;
 constexpr uint32_t kTopIntrStatus   = 0x014u;
 constexpr uint32_t kTopIntrClear    = 0x018u;
 constexpr uint32_t kCtl0Flush       = 0x15018u;
@@ -74,6 +87,10 @@ constexpr uint32_t kIntf1TearVsync      = 0x35288u;
 constexpr uint32_t kIntf1TearIrqLine    = 0x352a4u;
 constexpr uint32_t kIntf1TearSentLine   = 0x352b0u;
 constexpr uint32_t kIntf1TearAutoref    = 0x352b4u;
+constexpr uint32_t kIntf1TearIntrEn     = 0x35800u;
+constexpr uint32_t kIntf1TearIntrStatus = 0x35804u;
+constexpr uint32_t kIntf1TearIntrClear  = 0x35808u;
+constexpr uint32_t kTearRdPtrBit        = 1u << 2;
 constexpr uint32_t kTeConnected         = 1u << 20;
 constexpr uint32_t kAutorefreshOn       = 1u << 31;
 constexpr uint64_t kDoneTimeoutUs       = 84000ULL; // KICKOFF_TIMEOUT_MS (84 ms)
@@ -135,6 +152,7 @@ struct DadaDpu12Ctx {
     IOLock *hwLock = nullptr;
     IOMemoryDescriptor *mdpDesc = nullptr;
     IOMemoryMap *mdpMap = nullptr;
+    volatile uint32_t *mdss = nullptr;
     volatile uint32_t *mdp = nullptr;
     IOMemoryDescriptor *dsi0Desc = nullptr;
     IOMemoryMap *dsi0Map = nullptr;
@@ -171,6 +189,15 @@ struct DadaDpu12Ctx {
     uint64_t frameStartedUs = 0ULL;
     uint64_t demandStarts = 0ULL;
     uint64_t demandLost = 0ULL;
+    // Hardware VBlank IRQ state (SM8750 MDSS SPI 83 -> INTF1 TEAR_RD_PTR).
+    bool irqAttached = false;
+    bool vblankArmedWanted = false;
+    bool irqStormed = false;
+    uint32_t irqStrays = 0u;
+    uint64_t vblankIrqCount = 0ULL;
+    uint64_t vblankLastAbs = 0ULL;
+    void (*vblankCb)(void *) = nullptr;
+    void *vblankCtx = nullptr;
     // Live scanout synchronization so Adreno 830 never overwrites a framebuffer while DPU 12 scans it out.
     native_dpu::SurfaceKey activeSurface = {};
     native_dpu::SurfaceKey pendingSurface = {};
@@ -203,6 +230,41 @@ static inline void lockHw(DadaDpu12Ctx *c) {
 
 static inline void unlockHw(DadaDpu12Ctx *c) {
     if (c && c->hwLock) IOLockUnlock(c->hwLock);
+}
+
+static void dpuMdssIrqHandler(void *ctx) {
+    auto *c = static_cast<DadaDpu12Ctx *>(ctx);
+    if (!c || !c->mdss || !c->mdp || __atomic_load_n(&c->irqStormed, __ATOMIC_ACQUIRE)) return;
+    if ((rd32(c->mdss, kMdssIntrStatus) & kMdssIntrMdp) == 0u) {
+        if (++c->irqStrays >= 64u) {
+            __atomic_store_n(&c->irqStormed, true, __ATOMIC_RELEASE);
+            wr32(c->mdp, kIntf1TearIntrEn, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (&armcpu_spi_set_enabled) armcpu_spi_set_enabled(kSpiMdssIntid, false);
+        }
+        return;
+    }
+    const uint32_t tearSt = rd32(c->mdp, kIntf1TearIntrStatus) & kTearRdPtrBit;
+    if (tearSt != 0u) {
+        wr32(c->mdp, kIntf1TearIntrClear, tearSt);
+        __asm__ volatile("dsb sy" ::: "memory");
+        c->irqStrays = 0u;
+        uint64_t nowAbs = 0;
+        clock_get_uptime(&nowAbs);
+        __atomic_store_n(&c->vblankLastAbs, nowAbs, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&c->vblankIrqCount, 1ULL, __ATOMIC_RELAXED);
+        void (*cb)(void *) = __atomic_load_n(&c->vblankCb, __ATOMIC_ACQUIRE);
+        if (cb) cb(__atomic_load_n(&c->vblankCtx, __ATOMIC_ACQUIRE));
+        return;
+    }
+    // Unexpected MDP source: mask tear enable and guard against level storm.
+    if (++c->irqStrays >= 64u) {
+        __atomic_store_n(&c->irqStormed, true, __ATOMIC_RELEASE);
+        wr32(c->mdp, kIntf1TearIntrEn, 0u);
+        wr32(c->mdp, kTopIntrEn, 0u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (&armcpu_spi_set_enabled) armcpu_spi_set_enabled(kSpiMdssIntid, false);
+    }
 }
 
 static bool enableDispCcAhb() {
@@ -741,7 +803,7 @@ static bool dpuStart(void *opaque, uint32_t width, uint32_t height, uint32_t hz)
         }
     }
     if (!c->mdp) {
-        c->mdpDesc = IOMemoryDescriptor::withPhysicalAddress(kMdpBase, kMdpBytes, kIODirectionInOut);
+        c->mdpDesc = IOMemoryDescriptor::withPhysicalAddress(kMdssBase, kMdssBytes, kIODirectionInOut);
         c->mdpMap = c->mdpDesc ? c->mdpDesc->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
         if (!c->mdpMap || !c->mdpMap->getVirtualAddress()) {
             if (c->mdpMap) { c->mdpMap->release(); c->mdpMap = nullptr; }
@@ -749,7 +811,8 @@ static bool dpuStart(void *opaque, uint32_t width, uint32_t height, uint32_t hz)
             native_dpu9_stats[0] = -2;
             return false;
         }
-        c->mdp = reinterpret_cast<volatile uint32_t *>(c->mdpMap->getVirtualAddress());
+        c->mdss = reinterpret_cast<volatile uint32_t *>(c->mdpMap->getVirtualAddress());
+        c->mdp = c->mdss + (0x1000u >> 2);
     }
     if (!c->dsi0) {
         c->dsi0Desc = IOMemoryDescriptor::withPhysicalAddress(kDsi0Base, kDsi0Bytes, kIODirectionInOut);
@@ -803,6 +866,27 @@ static bool dpuStart(void *opaque, uint32_t width, uint32_t height, uint32_t hz)
     c->active = true;
     c->panelBlanked = false;
     c->panelOff = false;
+    if (!c->irqAttached && &armcpu_spi_attach && c->mdss && c->mdp) {
+        wr32(c->mdp, kIntf1TearIntrEn, 0u);
+        wr32(c->mdp, kIntf1TearIntrClear, kTearRdPtrBit);
+        wr32(c->mdp, kTopIntrEn, 0u);
+        if (c->ppDoneBit) wr32(c->mdp, kTopIntrClear, c->ppDoneBit);
+        __asm__ volatile("dsb sy" ::: "memory");
+        const uint32_t mdssSt = rd32(c->mdss, kMdssIntrStatus);
+        if (mdssSt == 0u) {
+            uint32_t rb = 0u;
+            uint64_t router = 0ULL;
+            const IOReturn rc = armcpu_spi_attach(kSpiMdssIntid, false, dpuMdssIrqHandler, c, &rb, &router);
+            c->irqAttached = (rc == kIOReturnSuccess);
+            printf("[dada-dpu12] mdss irq spi=83 intid=%u rc=0x%x rb=0x%x router=0x%llx\n",
+                   kSpiMdssIntid, static_cast<unsigned>(rc), rb, static_cast<unsigned long long>(router));
+            if (c->irqAttached && __atomic_load_n(&c->vblankArmedWanted, __ATOMIC_ACQUIRE)) {
+                sheng_dpu_vblank_arm(true);
+            }
+        } else {
+            printf("[dada-dpu12] mdss irq skipped: MDSS_INTR_STATUS=0x%x\n", mdssSt);
+        }
+    }
     native_dpu9_stats[0] = 1;
     native_dpu9_stats[1] = static_cast<int32_t>(c->hz);
     startBacklightService(c);
@@ -815,6 +899,7 @@ static bool dpuStart(void *opaque, uint32_t width, uint32_t height, uint32_t hz)
 static void dpuStop(void *opaque) {
     auto *c = static_cast<DadaDpu12Ctx *>(opaque);
     if (!c || !c->active || !c->mdp) return;
+    sheng_dpu_vblank_arm(false);
     lockHw(c);
     flipToBootLocked(c);
     c->active = false;
@@ -863,9 +948,14 @@ static bool dpuPresent(void *opaque, const native_dpu::LayerDesc *layers, uint32
     const uint32_t wantFmt = isBoot ? c->bootFormat : (isFp16 ? kFmtFp16Hw : kFmtBgraHw);
     const uint32_t wantUnpk = isBoot ? c->bootUnpack : (isFp16 ? kUnpkFp16Hw : kUnpkBgraHw);
 
-    // Ensure Adreno 830 has finished rendering this surface before DPU 12 scans it out (prevents Metal flicker).
-    if (!isBoot && &native_adreno_wait_display_idle) {
-        native_adreno_wait_display_idle(50000u);
+    // Ensure Adreno 830 has finished rendering THIS surface before DPU 12 scans it out.
+    // Prefer per-surface IRQ-sleeping wait over full-GPU busy-spin so background apps don't stall flips.
+    if (!isBoot) {
+        if (l.surface.first != 0ULL && &dada_turnip_wait_surface_phys) {
+            dada_turnip_wait_surface_phys(l.surface.first, 50000u);
+        } else if (&native_adreno_wait_display_idle) {
+            native_adreno_wait_display_idle(50000u);
+        }
     }
 
     lockHw(c);
@@ -926,6 +1016,28 @@ static bool dpuPresent(void *opaque, const native_dpu::LayerDesc *layers, uint32
 
     __atomic_fetch_add(&native_dpu9_stats[2], 1, __ATOMIC_RELAXED);
     if (isFp16) __atomic_fetch_add(&native_dpu9_stats[4], 1, __ATOMIC_RELAXED);
+    {
+        static uint64_t sWinStartUs = 0;
+        static uint32_t sWinFlips = 0;
+        const uint64_t tNow = nowUs();
+        if (!sWinStartUs) sWinStartUs = tNow;
+        ++sWinFlips;
+        if (tNow - sWinStartUs >= 1000000ULL) {
+            const uint64_t dtMs = (tNow - sWinStartUs) / 1000ULL;
+            const uint32_t fps10 = dtMs ? static_cast<uint32_t>((uint64_t(sWinFlips) * 10000ULL) / dtMs) : 0u;
+            uint64_t gn = 0, gmin = 0, gavg = 0, gmax = 0, go8 = 0;
+            if (&dada_turnip_take_frame_prof) dada_turnip_take_frame_prof(&gn, &gmin, &gavg, &gmax, &go8);
+            if (sWinFlips >= 15u) {
+                printf("[dada-fps] %u.%u fps (%u flips/%llums) gpu(n=%llu min=%llu avg=%llu max=%llu over8ms=%llu us)\n",
+                       fps10 / 10u, fps10 % 10u, sWinFlips, static_cast<unsigned long long>(dtMs),
+                       static_cast<unsigned long long>(gn), static_cast<unsigned long long>(gmin),
+                       static_cast<unsigned long long>(gavg), static_cast<unsigned long long>(gmax),
+                       static_cast<unsigned long long>(go8));
+            }
+            sWinStartUs = tNow;
+            sWinFlips = 0;
+        }
+    }
     if (outLatchHint) *outLatchHint = 0;
     return true;
 }
@@ -954,22 +1066,26 @@ static bool dpuPollLatched(void *opaque, uint64_t *outConfirmAbs) {
     if (!c || !c->active || !c->mdp) return true;
     bool latched = false;
     if (c->demand) {
+        // Refresh PINGPONG_DONE completion state (for dpuScanoutBusy buffer release),
+        // but report the frame latched as soon as CTL0_FLUSH clears at TE so backboardd
+        // can pipeline rendering the next frame in parallel with the ~4.5 ms DSI GRAM transfer.
         if (__atomic_load_n(&c->framePending, __ATOMIC_ACQUIRE) != 0u) {
-            if ((rd32(c->mdp, kTopIntrStatus) & c->ppDoneBit) == 0u &&
-                (nowUs() - c->frameStartedUs) < kDoneTimeoutUs) {
-                return false;
-            }
-            lockHw(c);
-            if (c->demand && __atomic_load_n(&c->framePending, __ATOMIC_ACQUIRE) != 0u) {
-                if (!pollDoneLocked(c)) {
-                    if (nowUs() - c->frameStartedUs >= kDoneTimeoutUs) {
+            const bool ppDone = (rd32(c->mdp, kTopIntrStatus) & c->ppDoneBit) != 0u;
+            const bool timedOut = !ppDone && (nowUs() - c->frameStartedUs) >= kDoneTimeoutUs;
+            if (ppDone || timedOut) {
+                lockHw(c);
+                if (c->demand && __atomic_load_n(&c->framePending, __ATOMIC_ACQUIRE) != 0u) {
+                    if (!pollDoneLocked(c) && (nowUs() - c->frameStartedUs) >= kDoneTimeoutUs) {
                         fallBackToAutoLocked(c, 0x3u);
-                    } else {
-                        unlockHw(c);
-                        return false;
                     }
                 }
+                unlockHw(c);
             }
+        }
+        latched = (__atomic_load_n(&c->framePending, __ATOMIC_ACQUIRE) == 0u) ||
+                  ((rd32(c->mdp, kCtl0Flush) & 0x3u) == 0u);
+        if (latched && __atomic_load_n(&c->pendingKey, __ATOMIC_ACQUIRE) != 0ULL) {
+            lockHw(c);
             if (__atomic_load_n(&c->pendingKey, __ATOMIC_ACQUIRE) != 0ULL) {
                 c->activeSurface = c->pendingSurface;
                 c->pendingSurface = {};
@@ -978,7 +1094,6 @@ static bool dpuPollLatched(void *opaque, uint64_t *outConfirmAbs) {
             }
             unlockHw(c);
         }
-        latched = true;
     } else {
         latched = (rd32(c->mdp, kCtl0Flush) & 0x3u) == 0u;
         if (latched && __atomic_load_n(&c->pendingKey, __ATOMIC_ACQUIRE) != 0ULL) {
@@ -1000,8 +1115,22 @@ static bool dpuPollLatched(void *opaque, uint64_t *outConfirmAbs) {
 static bool dpuQuerySurfaceFences(void *opaque, const native_dpu::SurfaceKey *keys, uint32_t count,
                                   uint32_t *issued, uint32_t *retired, uint32_t *status) {
     (void)opaque;
-    (void)keys;
-    (void)count;
+    if (keys && count > 0u && keys[0].first != 0ULL && &dada_turnip_query_surface_fence) {
+        uint32_t sub = 0u, ret = 0u;
+        if (dada_turnip_query_surface_fence(keys[0].first, &sub, &ret)) {
+            if (issued) *issued = sub;
+            if (retired) *retired = ret;
+            if (status) *status = (int32_t(ret - sub) >= 0) ? native_dpu::kFenceReadySurface : 0u;
+            return true;
+        }
+        // Surface has no pending GPU write tracked in TurnipAdreno830 -> ready immediately.
+        static volatile uint32_t sReadySeq = 0;
+        const uint32_t v = __atomic_add_fetch(&sReadySeq, 1u, __ATOMIC_RELAXED);
+        if (issued) *issued = v;
+        if (retired) *retired = v;
+        if (status) *status = native_dpu::kFenceReadySurface;
+        return true;
+    }
     if (&native_adreno_wait_display_idle) {
         native_adreno_wait_display_idle(50000u);
     }
@@ -1155,6 +1284,32 @@ extern "C" void qcom_dsi_backlight_display_power(bool on) {
     lockHw(c);
     setPanelPowerLocked(c, on);
     unlockHw(c);
+}
+
+extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+    auto *c = &gCtx;
+    __atomic_store_n(&c->vblankCb, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->vblankCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->vblankCb, cb, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" void sheng_dpu_vblank_arm(bool enable) {
+    auto *c = &gCtx;
+    __atomic_store_n(&c->vblankArmedWanted, enable, __ATOMIC_RELEASE);
+    if (!c->active || !c->mdp || !c->irqAttached || __atomic_load_n(&c->irqStormed, __ATOMIC_ACQUIRE)) return;
+    if (enable) {
+        wr32(c->mdp, kIntf1TearIntrClear, kTearRdPtrBit);
+        __asm__ volatile("dsb sy" ::: "memory");
+        wr32(c->mdp, kIntf1TearIntrEn, kTearRdPtrBit);
+    } else {
+        wr32(c->mdp, kIntf1TearIntrEn, 0u);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
+    return __atomic_load_n(&gCtx.vblankLastAbs, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void qcom_dpu9_fuxi_backend_probe(void) {

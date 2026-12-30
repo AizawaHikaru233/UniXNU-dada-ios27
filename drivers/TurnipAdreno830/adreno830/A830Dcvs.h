@@ -42,7 +42,7 @@ struct A830DcvsConfig {
     uint32_t idleWindowMs=0;            /* the window while idle, a submission wakes the thread anyway (0: windowMs) */
     /* A submission this long after the previous one begins a burst (machdep.sm8750_gpu_busy; Android's 80 ms KGSL idle timer). */
     uint32_t burstGapMs=80;
-    uint32_t touchBoostKhz=734000,touchHoldMs=300;
+    uint32_t touchBoostKhz=734000,touchHoldMs=1000;
     uint32_t statusMs=1000;             /* status rows, fault poll, memory row */
     uint32_t residencyMs=10000;         /* residency window of the DCVS row */
 };

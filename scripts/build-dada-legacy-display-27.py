@@ -476,7 +476,6 @@ extern "C" volatile uint64_t native_adreno_fence_wake[8] = {};
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,void *) {return false;}
-extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) {}
 extern "C" void native_adreno_arm_display_watch(uint32_t,uint32_t,uint32_t,bool) {}
 extern "C" void native_adreno_disarm_display_watch(void) {}
 extern "C" int native_gpu_trace_enabled(void) {return 0;}
@@ -631,6 +630,8 @@ _strong_in_support = {
     'native_haptics_stats', 'fuxi_cpufreq_snap_line',
     'qcom_dpu9_fuxi_backend_probe', 'native_dpu9_stats', 'native_dpu9_ubwc_diag',
     'native_dpu_ubwc_companion_matches',
+    'sheng_dpu_vblank_register', 'sheng_dpu_vblank_arm', 'sheng_dpu_vblank_last_abs',
+    'dada_turnip_query_surface_fence', 'dada_turnip_wait_surface_phys', 'dada_turnip_take_frame_prof',
     'qcom_dsi_backlight_display_power', 'native_backlight_stats',
     'sheng_thermal_row', 'sheng_thermal_pressure_level', 'native_charger_stats',
 }
