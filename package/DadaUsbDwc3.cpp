@@ -759,8 +759,8 @@ static void usbHotplugPoll(thread_call_param_t, thread_call_param_t) {
         if (last && now > last) absolutetime_to_nanoseconds(now - last, &deltaNs);
         if (lnk == 0u && native_usb_stats[11] > 50u && deltaNs < 3ULL * 1000000000ULL) {
             gHadActiveSession = true;
-        } else if (gHadActiveSession && deltaNs >= 5ULL * 1000000000ULL &&
-                   (lnk == 3u || lnk == 4u || lnk == 5u)) {
+        } else if (gHadActiveSession && deltaNs >= 10ULL * 1000000000ULL &&
+                   (lnk == 4u || lnk == 5u)) {
             gHadActiveSession = false;
             ++gHotplugCycles;
             IOLog("DadaUsbDwc3: host disconnect detected (lnk=%u, cycle=%u) -> re-arming XDCI\n",
@@ -835,7 +835,7 @@ extern "C" void dada_dwc3_publish(void) {
         // Announce USBHost cable to IOResources so configd USBDeviceConfiguration & lockdownd launch.
         IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
         native_usb_stats[20] = static_cast<uint32_t>(controller->cable(true));
-        unsigned hotplug = 1u;
+        unsigned hotplug = 0u;
         PE_parse_boot_argn("usb-hotplug", &hotplug, sizeof hotplug);
         if (hotplug && !gHotplugCall) {
             gHotplugCall = thread_call_allocate(usbHotplugPoll, nullptr);
