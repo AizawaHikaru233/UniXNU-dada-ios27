@@ -30,7 +30,7 @@ void dadaSmmuUnlock(void *) {
 
 } /* namespace */
 
-extern "C" void dada_baseband_probe(void) {
+extern "C" __attribute__((visibility("default"))) void dada_baseband_probe(void) {
     if (gStarted) return;
     unsigned enable = 0;
     PE_parse_boot_argn("dada-baseband", &enable, sizeof(enable));
