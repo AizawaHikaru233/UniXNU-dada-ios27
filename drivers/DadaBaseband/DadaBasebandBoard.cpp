@@ -6,7 +6,10 @@
  * Opt-in via kernel boot-arg `dada-baseband=1` so the daily-driver Wi-Fi/Metal
  * boot path remains untouched unless explicitly enabled.
  */
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
@@ -14,11 +17,15 @@
 #include "DadaBasebandMap.h"
 #include "QcomSdx70Baseband.h"
 
-extern "C" bool dada_baseband_storage_init(struct qcom_sdx70_config *cfg);
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+bool dada_baseband_storage_init(struct qcom_sdx70_config *cfg);
+}
 
 namespace {
 
 bool gStarted = false;
+IOMemoryMap *gRmtfsMap = nullptr;
 
 bool dadaSmmuLock(void *) {
     return (&sm8550_apps_smmu_lock != nullptr) ? sm8550_apps_smmu_lock() : true;
@@ -40,7 +47,9 @@ extern "C" __attribute__((visibility("default"))) void dada_baseband_probe(void)
         return;
     }
 
+    void *tok = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     qcom_sdx70_baseband_static_init();
+    OSMetaClass::postModLoad(tok);
 
     struct qcom_sdx70_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -48,6 +57,18 @@ extern "C" __attribute__((visibility("default"))) void dada_baseband_probe(void)
         native_sdx70_boot_stats[1] = -102;
         IOLog("DadaBaseband: UFS modemfirmware/modem partitions not ready\n");
         return;
+    }
+    if (!gRmtfsMap) {
+        IODeviceMemory *mem = IODeviceMemory::withRange(DADA_BB_RMTFS_PHYS, DADA_BB_RMTFS_SIZE);
+        if (mem) {
+            gRmtfsMap = mem->map(kIOMapWriteCombineCache);
+            mem->release();
+        }
+    }
+    if (gRmtfsMap && gRmtfsMap->getVirtualAddress()) {
+        cfg.rmtfs.shared_phys = DADA_BB_RMTFS_PHYS;
+        cfg.rmtfs.shared_size = (uint32_t)DADA_BB_RMTFS_SIZE;
+        cfg.rmtfs.shared_virt = reinterpret_cast<void *>(gRmtfsMap->getVirtualAddress());
     }
     cfg.smmu.lock = dadaSmmuLock;
     cfg.smmu.unlock = dadaSmmuUnlock;
