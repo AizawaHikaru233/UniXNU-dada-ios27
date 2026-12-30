@@ -9,7 +9,9 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
+#include <IOKit/IOService.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -56,12 +58,54 @@ extern "C" __attribute__((visibility("default"))) void dada_baseband_probe(void)
         chosen->release();
     }
     if (IORegistryEntry *prod = IORegistryEntry::fromPath("/product", gIODTPlane)) {
-        static const char kChipset[] = "Mav25";
+        static const char kChipset[] = "mav25";
         if (OSData *d = OSData::withBytes(kChipset, sizeof(kChipset))) {
             prod->setProperty("baseband-chipset", d);
             d->release();
         }
+        const uint32_t hbr = 1u;
+        if (OSData *d = OSData::withBytes(&hbr, sizeof(hbr))) {
+            prod->setProperty("high-bandwidth-radio", d);
+            d->release();
+        }
         prod->release();
+    }
+    /* Publish stock V57AP IODeviceTree:/baseband node so libTelephonyUtilDynamic & CommCenter
+     * select the Mav25 RadioModule instead of NoBBRadioModule. */
+    if (!IORegistryEntry::fromPath("/baseband", gIODTPlane)) {
+        if (IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane)) {
+            IOService *bbNode = OSTypeAlloc(IOService);
+            if (bbNode && bbNode->init()) {
+                bbNode->setName("baseband", gIODTPlane);
+                bbNode->setName("baseband");
+                auto setStr = [&](const char *k, const char *v) {
+                    if (OSData *d = OSData::withBytes(v, (unsigned int)strlen(v) + 1u)) {
+                        bbNode->setProperty(k, d);
+                        d->release();
+                    }
+                };
+                auto setU32 = [&](const char *k, uint32_t v) {
+                    if (OSData *d = OSData::withBytes(&v, sizeof(v))) {
+                        bbNode->setProperty(k, d);
+                        d->release();
+                    }
+                };
+                setStr("name", "baseband");
+                setStr("device_type", "baseband");
+                setStr("compatible", "baseband,n41");
+                setU32("class", 3u);
+                setU32("default-options", 4u);
+                setU32("imeisv", 0x0du);
+                bbNode->attachToParent(dtRoot, gIODTPlane);
+                if (IOService *plat = IOService::getPlatform()) {
+                    bbNode->attach(plat);
+                }
+                bbNode->registerService();
+                IOLog("DadaBaseband: published V57AP IODeviceTree:/baseband (mav25, baseband,n41)\n");
+            }
+            OSSafeReleaseNULL(bbNode);
+            dtRoot->release();
+        }
     }
 
     struct qcom_sdx70_config cfg;
