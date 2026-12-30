@@ -216,21 +216,30 @@ int rmtfsWrite(void *ctx, uint32_t fileId, uint32_t sector, uint32_t count,
 
 void rmtfsClose(void *, uint32_t) {}
 
+const char *normalizeTftpPath(const char *relPath) {
+    if (!relPath) return "";
+    while (*relPath == '/') ++relPath;
+    if (strncmp(relPath, "firmware/", 9) == 0) relPath += 9;
+    while (*relPath == '/') ++relPath;
+    return relPath;
+}
+
 int tftpStat(void *ctx, const char *relPath, uint32_t *sizeOut) {
     uint64_t sz = 0;
-    int rc = fwStat(ctx, relPath, &sz);
+    int rc = fwStat(ctx, normalizeTftpPath(relPath), &sz);
     if (rc) return rc;
     *sizeOut = (uint32_t)sz;
     return 0;
 }
 
 int tftpRead(void *ctx, const char *relPath, uint32_t offset, void *dst, uint32_t length, uint32_t *readOut) {
+    const char *norm = normalizeTftpPath(relPath);
     uint64_t sz = 0;
-    int rc = fwStat(ctx, relPath, &sz);
+    int rc = fwStat(ctx, norm, &sz);
     if (rc) return rc;
     if (offset >= sz) { *readOut = 0; return 0; }
     const uint32_t take = (sz - offset < length) ? (uint32_t)(sz - offset) : length;
-    rc = fwReadRange(ctx, relPath, offset, dst, take);
+    rc = fwReadRange(ctx, norm, offset, dst, take);
     if (rc) return rc;
     *readOut = take;
     return 0;

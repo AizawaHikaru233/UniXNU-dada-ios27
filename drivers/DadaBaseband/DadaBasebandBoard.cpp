@@ -7,9 +7,10 @@
  * boot path remains untouched unless explicitly enabled.
  */
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
-#include <libkern/c++/OSMetaClass.h>
-#include <mach/kmod.h>
+#include <IOKit/IORegistryEntry.h>
+#include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
@@ -17,10 +18,7 @@
 #include "DadaBasebandMap.h"
 #include "QcomSdx70Baseband.h"
 
-extern "C" {
-extern kmod_info_t g_kernel_kmod_info;
-bool dada_baseband_storage_init(struct qcom_sdx70_config *cfg);
-}
+extern "C" bool dada_baseband_storage_init(struct qcom_sdx70_config *cfg);
 
 namespace {
 
@@ -47,9 +45,24 @@ extern "C" __attribute__((visibility("default"))) void dada_baseband_probe(void)
         return;
     }
 
-    void *tok = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    qcom_sdx70_baseband_static_init();
-    OSMetaClass::postModLoad(tok);
+    /* Publish /chosen/coachz-baseband = <1> so QcomSdx70Mpss::ensureBasebandConfigured()
+     * activates the AppleBaseband / CommCenter bridge (and wraps preModLoad/postModLoad once). */
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        const uint32_t one = 1u;
+        if (OSData *d = OSData::withBytes(&one, sizeof(one))) {
+            chosen->setProperty("coachz-baseband", d);
+            d->release();
+        }
+        chosen->release();
+    }
+    if (IORegistryEntry *prod = IORegistryEntry::fromPath("/product", gIODTPlane)) {
+        static const char kChipset[] = "Mav25";
+        if (OSData *d = OSData::withBytes(kChipset, sizeof(kChipset))) {
+            prod->setProperty("baseband-chipset", d);
+            d->release();
+        }
+        prod->release();
+    }
 
     struct qcom_sdx70_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -75,7 +88,7 @@ extern "C" __attribute__((visibility("default"))) void dada_baseband_probe(void)
     cfg.smmu_output_bits = 0u; /* auto-detect from APPS SMMU IDR2 */
     cfg.cbs_chip_id = DADA_BB_CBS_CHIP_ID;
     cfg.enable_ims_sim2 = true;
-    cfg.enable_wan = (enable >= 2u); /* dada-baseband=1: control/DSDS only; =2: +IPA WAN */
+    cfg.enable_wan = true;
 
     gStarted = true;
     const int rc = qcom_sdx70_start(&cfg);
