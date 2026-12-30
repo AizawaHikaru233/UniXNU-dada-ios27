@@ -35,6 +35,7 @@ extern "C" void dada_baseband_probe(void) {
     unsigned enable = 0;
     PE_parse_boot_argn("dada-baseband", &enable, sizeof(enable));
     if (!enable) {
+        native_sdx70_boot_stats[1] = -101;
         IOLog("DadaBaseband: disabled (pass dada-baseband=1 to enable SM8750 MPSS/DSDS)\n");
         return;
     }
@@ -44,6 +45,7 @@ extern "C" void dada_baseband_probe(void) {
     struct qcom_sdx70_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     if (!dada_baseband_storage_init(&cfg)) {
+        native_sdx70_boot_stats[1] = -102;
         IOLog("DadaBaseband: UFS modemfirmware/modem partitions not ready\n");
         return;
     }
@@ -56,6 +58,7 @@ extern "C" void dada_baseband_probe(void) {
 
     gStarted = true;
     const int rc = qcom_sdx70_start(&cfg);
+    if (rc) native_sdx70_boot_stats[1] = -103 - rc;
     IOLog("DadaBaseband: qcom_sdx70_start(mode=%u, chip=0x%08x) -> rc=%d\n",
           enable, cfg.cbs_chip_id, rc);
 }

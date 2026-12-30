@@ -71,7 +71,7 @@ bool mountFirstFat(UfsFatMount *m, const char *partA, const char *partB) {
         uint64_t blocks = 0;
         if (!native_ufs_part_find(names[i], &m->lun, &m->first, &blocks)) continue;
         m->cached = UINT64_MAX;
-        if (fat_mount(&m->vol, blocks * 4096u, ufsFatRead, m) == 0) {
+        if (fat_mount_prefix(&m->vol, blocks * 4096u, ufsFatRead, m) == 0) {
             m->mounted = true;
             m->name = names[i];
             IOLog("DadaBaseband: mounted %s (LUN %u, %llu blocks)\n",
