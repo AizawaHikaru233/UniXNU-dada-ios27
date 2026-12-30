@@ -6,6 +6,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <mach/host_info.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -14,8 +15,11 @@
 extern "C" {
 kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 void thread_deallocate(thread_t thread);
+host_t host_priv_self(void);
+kern_return_t host_statistics(host_t host_priv, host_flavor_t flavor, host_info_t host_info_out, mach_msg_type_number_t *host_info_outCnt);
 void sheng_cpufreq_probe(void);
 void fuxi_cpufreq_display_power(bool on);
+void dada_cpu_input_boost(void);
 size_t fuxi_cpufreq_snap_line(char *out, size_t capacity);
 }
 
@@ -30,11 +34,11 @@ constexpr uint64_t kCmdDbSize = 0x20000ULL;
 constexpr uint64_t kRscDrv2Phys = 0x16520000ULL;
 constexpr uint64_t kRscDrv2Size = 0x10000ULL;
 
-constexpr uint32_t kTcsBase = 0x1000u;
+constexpr uint32_t kTcsBase = 0xd00u;
 constexpr uint32_t kTcsIrqEnable = 0x00u;
 constexpr uint32_t kTcsIrqStatus = 0x04u;
 constexpr uint32_t kTcsIrqClear = 0x08u;
-constexpr uint32_t kMsgIdWrite4 = (1u << 16) | 4u;
+constexpr uint32_t kMsgIdWrite4 = (1u << 16) | 8u;
 constexpr uint32_t kMsgIdResponse = (1u << 8);
 constexpr uint32_t kTcsControlEnable = (1u << 16);
 constexpr uint32_t kTcsControlTrigger = (1u << 24);
@@ -75,6 +79,27 @@ static volatile uint32_t gDdrVoted = 0;
 static volatile uint32_t gDdrIb = 0;
 static volatile uint32_t gProbeStarted = 0;
 static volatile bool gReady = false;
+static volatile bool gDisplayOn = true;
+static volatile uint64_t gInputBoostUntilUs = 0;
+static volatile uint32_t gLastBusyPct = 0;
+static volatile uint32_t gGovChanges = 0;
+
+static uint64_t nowUs() {
+    uint64_t t = 0, ns = 0;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ns);
+    return ns / 1000ULL;
+}
+
+static uint32_t levelForKhz(const CpuDomain &dom, uint32_t targetKhz) {
+    if (dom.levels == 0u) return 0u;
+    uint32_t best = 0u;
+    for (uint32_t l = 0; l <= dom.topSustained && l < dom.levels; ++l) {
+        best = l;
+        if (dom.khz[l] >= targetKhz) break;
+    }
+    return best;
+}
 
 static inline uint32_t rd32(vm_offset_t a) { return *reinterpret_cast<volatile uint32_t *>(a); }
 static inline void wr32(vm_offset_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(a) = v; }
@@ -154,7 +179,7 @@ static uint32_t rpmhAddress(const char *name) {
 }
 
 static bool rpmhWriteOne(uint32_t addr, uint32_t data) {
-    struct TcsLayout { uint32_t cmdEnable, wait, control, status, msgid, addrOff, dataOff; };
+    struct TcsLayout { uint32_t wait, control, status, cmdEnable, msgid, addrOff, dataOff; };
     TcsLayout tcs = { 0x10u, 0x14u, 0x18u, 0x1cu, 0x30u, 0x34u, 0x38u };
     const uint32_t id = rd32(gRsc.va);
     if (((id >> 16) & 0xffu) >= 3u) {
@@ -200,6 +225,19 @@ static bool rpmhVoteBcm(const char *name, uint32_t value) {
     return rpmhWriteOne(addr, value);
 }
 
+static void setDomainLevelLocked(uint32_t d, uint32_t target) {
+    if (d >= gDomains || gDom[d].levels == 0u) return;
+    if (target > gDom[d].topSustained) target = gDom[d].topSustained;
+    if (target == gDom[d].curLevel) return;
+    uint32_t out[4] = {}, n = 0;
+    const uint32_t in[2] = { d, target };
+    if (scmiCallLocked(kScmiPerfProto, 7u, in, 2u, out, 4u, &n) == 0) {
+        gDom[d].curLevel = target;
+        gDom[d].curKhz = gDom[d].khz[target];
+        __atomic_fetch_add(&gGovChanges, 1u, __ATOMIC_RELAXED);
+    }
+}
+
 static void applyDomainsLocked(bool sustained) {
     uint32_t out[8] = {}, n = 0;
     for (uint32_t d = 0; d < gDomains; ++d) {
@@ -207,14 +245,15 @@ static void applyDomainsLocked(bool sustained) {
         const uint32_t target = sustained ? gDom[d].topSustained : 0u;
         const uint32_t in[2] = { d, target };
         const int r = scmiCallLocked(kScmiPerfProto, 7u, in, 2u, out, 4u, &n);
+        sleepMs(2);
         uint32_t cur = target;
         if (scmiCallLocked(kScmiPerfProto, 8u, in, 1u, out + 4, 4u, &n) == 0 && n > 1u) {
             cur = out[5];
         }
         gDom[d].curLevel = cur;
         gDom[d].curKhz = (cur < gDom[d].levels) ? gDom[d].khz[cur] : 0u;
-        printf("[dada-cpu] dom%u '%s' -> L%u (%u MHz) rc=%d/%d\n",
-               d, gDom[d].name, cur, gDom[d].curKhz / 1000u, r, (n > 0u) ? (int)out[0] : -99);
+        printf("[dada-cpu] dom%u '%s' req=L%u -> L%u (%u MHz) rc=%d/%d\n",
+               d, gDom[d].name, target, cur, gDom[d].curKhz / 1000u, r, (n > 0u) ? (int)out[0] : -99);
     }
 }
 
@@ -268,9 +307,10 @@ static void dadaCpuThread(void *param, wait_result_t) {
         }
         gDom[d].levels = index < 64u ? index : 64u;
         uint32_t maxMhz = 2600u;
-        PE_parse_boot_argn("dadacpumax", &maxMhz, sizeof(maxMhz));
+        const bool hasMaxArg = PE_parse_boot_argn("dadacpumax", &maxMhz, sizeof(maxMhz));
         const uint32_t capKhz = (maxMhz > 0u) ? (maxMhz * 1000u) : gDom[d].sustainedKhz;
-        const uint32_t limitKhz = (gDom[d].sustainedKhz > 0u && capKhz > gDom[d].sustainedKhz) ? gDom[d].sustainedKhz : capKhz;
+        const uint32_t limitKhz = (!hasMaxArg && gDom[d].sustainedKhz > 0u && capKhz > gDom[d].sustainedKhz)
+            ? gDom[d].sustainedKhz : capKhz;
         gDom[d].topSustained = 0u;
         for (uint32_t l = 0; l < gDom[d].levels; ++l) {
             if (gDom[d].khz[l] <= limitKhz || limitKhz == 0u) {
@@ -290,28 +330,85 @@ static void dadaCpuThread(void *param, wait_result_t) {
     }
 
     if (stage >= 2u && gDomains > 0u) {
+        // Start with full DDR vote, then enter dynamic load-based CPU governor loop so
+        // idle temperature drops to ~45C while single-core/multi-core/touch burst to max OPP.
         applyDomainsLocked(true);
     }
     gReady = true;
     IOLockUnlock(gScmiLock);
 
-    // Vote SM8750 memory controller (MC0) and shared hub (SH0) bandwidth via RPMh BCM so DDR/LLCC
-    // does not stay pinned at bootloader floor. Overridable via dadaddr=<IB> (0 disables).
-    uint32_t ib = 0x1000u;
+    // Vote SM8750 memory controller (MC0), shared hub (SH0), and ACV via RPMh BCM so DDR/LLCC
+    // runs at full LPDDR5X bandwidth. Overridable via dadaddr=<IB> (0 disables).
+    uint32_t ib = 0x3fffu;
     PE_parse_boot_argn("dadaddr", &ib, sizeof(ib));
     gDdrIb = ib;
     if (stage >= 2u && ib != 0u) {
         if (gCmdDb.open(kCmdDbPhys, kCmdDbSize, kIOMapCopybackCache) &&
             gRsc.open(kRscDrv2Phys, kRscDrv2Size, kIOMapInhibitCache)) {
             const uint32_t v = (1u << 30) | (1u << 29) | ((ib & 0x3fffu) << 14) | (ib & 0x3fffu);
-            const bool mc0 = rpmhVoteBcm("MC0", v);
             const bool sh0 = rpmhVoteBcm("SH0", v);
-            gDdrVoted = (mc0 ? 1u : 0u) | (sh0 ? 2u : 0u);
-            printf("[dada-cpu] DDR BCM vote %#x (ib=%#x): MC0=%s SH0=%s\n",
-                   v, ib, mc0 ? "ok" : "fail", sh0 ? "ok" : "fail");
+            const bool mc0 = rpmhVoteBcm("MC0", v);
+            const bool acv = rpmhVoteBcm("ACV", (1u << 30) | (1u << 29) | 1u);
+            gDdrVoted = (mc0 ? 1u : 0u) | (sh0 ? 2u : 0u) | (acv ? 4u : 0u);
+            printf("[dada-cpu] DDR BCM vote %#x (ib=%#x): SH0=%s MC0=%s ACV=%s\n",
+                   v, ib, sh0 ? "ok" : "fail", mc0 ? "ok" : "fail", acv ? "ok" : "fail");
         } else {
             printf("[dada-cpu] DDR BCM map failed\n");
         }
+    }
+
+    if (stage < 2u || gDomains == 0u) return;
+
+    // Dynamic load + touch-boost CPU governor (25 ms cadence, stack-only host_statistics).
+    host_cpu_load_info_data_t prev = {};
+    mach_msg_type_number_t cnt = HOST_CPU_LOAD_INFO_COUNT;
+    (void)host_statistics(host_priv_self(), HOST_CPU_LOAD_INFO, reinterpret_cast<host_info_t>(&prev), &cnt);
+    uint32_t idleStreak = 0u;
+    for (;;) {
+        sleepMs(25);
+        if (!__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) continue;
+        host_cpu_load_info_data_t cur = {};
+        cnt = HOST_CPU_LOAD_INFO_COUNT;
+        if (host_statistics(host_priv_self(), HOST_CPU_LOAD_INFO, reinterpret_cast<host_info_t>(&cur), &cnt) != KERN_SUCCESS) {
+            continue;
+        }
+        const uint64_t dUser = cur.cpu_ticks[CPU_STATE_USER] - prev.cpu_ticks[CPU_STATE_USER];
+        const uint64_t dSys  = cur.cpu_ticks[CPU_STATE_SYSTEM] - prev.cpu_ticks[CPU_STATE_SYSTEM];
+        const uint64_t dNice = cur.cpu_ticks[CPU_STATE_NICE] - prev.cpu_ticks[CPU_STATE_NICE];
+        const uint64_t dIdle = cur.cpu_ticks[CPU_STATE_IDLE] - prev.cpu_ticks[CPU_STATE_IDLE];
+        prev = cur;
+        const uint64_t dBusy = dUser + dSys + dNice;
+        const uint64_t dTot = dBusy + dIdle;
+        if (dTot == 0ULL) continue;
+        // busyPct = 0..100 across all 8 cores; busyCoresX10 = 0..80 (10 = 1 full core busy).
+        const uint32_t busyPct = static_cast<uint32_t>((dBusy * 100ULL) / dTot);
+        const uint32_t busyCoresX10 = static_cast<uint32_t>((dBusy * 80ULL) / dTot);
+        __atomic_store_n(&gLastBusyPct, busyPct, __ATOMIC_RELAXED);
+        const bool touchBoost = nowUs() < __atomic_load_n(&gInputBoostUntilUs, __ATOMIC_ACQUIRE);
+
+        uint32_t wantKhz0 = 1000000u;
+        uint32_t wantKhz1 = 1100000u;
+        if (touchBoost || busyCoresX10 >= 4u) {
+            // Any active single-core (>= 0.4 core), multi-core, or touch workload: full boost both clusters.
+            idleStreak = 0u;
+            wantKhz0 = 3600000u;
+            wantKhz1 = 4400000u;
+        } else {
+            // Hysteresis: wait 6 idle ticks (150 ms) before dropping to cool idle floor (~50C).
+            if (idleStreak < 6u) {
+                ++idleStreak;
+                continue;
+            }
+            wantKhz0 = 1000000u;
+            wantKhz1 = 1100000u;
+        }
+
+        IOLockLock(gScmiLock);
+        if (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) {
+            if (gDomains >= 1u) setDomainLevelLocked(0u, levelForKhz(gDom[0], wantKhz0));
+            if (gDomains >= 2u) setDomainLevelLocked(1u, levelForKhz(gDom[1], wantKhz1));
+        }
+        IOLockUnlock(gScmiLock);
     }
 }
 
@@ -335,7 +432,12 @@ extern "C" void sheng_cpufreq_probe(void) {
     }
 }
 
+extern "C" void dada_cpu_input_boost(void) {
+    __atomic_store_n(&gInputBoostUntilUs, nowUs() + 800000ULL, __ATOMIC_RELEASE);
+}
+
 extern "C" void fuxi_cpufreq_display_power(bool on) {
+    __atomic_store_n(&gDisplayOn, on, __ATOMIC_RELEASE);
     if (!gReady || gCpuStage < 2u || !gScmiLock || gDomains == 0u) return;
     IOLockLock(gScmiLock);
     applyDomainsLocked(on);
@@ -344,7 +446,10 @@ extern "C" void fuxi_cpufreq_display_power(bool on) {
 
 extern "C" size_t fuxi_cpufreq_snap_line(char *out, size_t capacity) {
     if (!out || capacity < 32u || !gReady) return 0u;
-    int at = snprintf(out, capacity, "[dada-cpu] scmi=%#x ddr=%u(%#x)", gScmiVersion, gDdrVoted, gDdrIb);
+    int at = snprintf(out, capacity, "[dada-cpu] scmi=%#x ddr=%u(%#x) busy=%u%% chg=%u",
+                      gScmiVersion, gDdrVoted, gDdrIb,
+                      __atomic_load_n(&gLastBusyPct, __ATOMIC_RELAXED),
+                      __atomic_load_n(&gGovChanges, __ATOMIC_RELAXED));
     for (uint32_t d = 0; d < gDomains && at > 0 && static_cast<size_t>(at) + 24u < capacity; ++d) {
         at += snprintf(out + at, capacity - static_cast<size_t>(at),
                        " d%u=L%u(%uM)", d, gDom[d].curLevel, gDom[d].curKhz / 1000u);

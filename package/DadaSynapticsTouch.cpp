@@ -29,6 +29,8 @@ volatile uint32_t native_touch_contacts;
 volatile int native_touch_last_x;
 volatile int native_touch_last_y;
 volatile uint32_t native_touch_irq_stats[4];
+void sm8750_gpu_input_boost(void) __attribute__((weak_import));
+void dada_cpu_input_boost(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -670,6 +672,9 @@ done:
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = seq + 2;
     native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1;
+
+    if (&sm8750_gpu_input_boost) sm8750_gpu_input_boost();
+    if (&dada_cpu_input_boost) dada_cpu_input_boost();
 
     void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE);
     if (sink) sink(gTouchSinkContext);
