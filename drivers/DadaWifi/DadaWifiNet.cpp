@@ -635,9 +635,17 @@ static errno_t wifiIfIoctl(ifnet_t ifp, unsigned long cmd, void *data) {
     if (cmd == SIOCGIFDEVMTU) {
         auto *ifr = static_cast<struct ifreq *>(data);
         if (!ifr) return EINVAL;
-        ifr->ifr_devmtu.ifdm_current = 1500;
+        ifr->ifr_devmtu.ifdm_current = int(ifnet_mtu(ifp));
         ifr->ifr_devmtu.ifdm_min = 68;
         ifr->ifr_devmtu.ifdm_max = 1500;
+        return 0;
+    }
+
+    if (cmd == SIOCSIFMTU) {
+        auto *ifr = static_cast<struct ifreq *>(data);
+        if (!ifr) return EINVAL;
+        if (ifr->ifr_mtu < 68 || ifr->ifr_mtu > 1500) return EINVAL;
+        (void)ifnet_set_mtu(ifp, uint32_t(ifr->ifr_mtu));
         return 0;
     }
 
@@ -716,7 +724,10 @@ extern "C" void dada_wifi_net_start(IOService *wifiService) {
         printf("[dada-wifi-net] ifnet_allocate_extended failed: %d\n", err);
         return;
     }
-    (void)ifnet_set_mtu(gNet.ifp, 1500);
+    unsigned wifiMtu = 1460u;
+    PE_parse_boot_argn("wifi-mtu", &wifiMtu, sizeof(wifiMtu));
+    if (wifiMtu < 576u || wifiMtu > 1500u) wifiMtu = 1460u;
+    (void)ifnet_set_mtu(gNet.ifp, wifiMtu);
     (void)ifnet_set_addrlen(gNet.ifp, 6);
     (void)ifnet_set_hdrlen(gNet.ifp, 14);
     (void)ifnet_set_flags(gNet.ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_UP, 0xffff);

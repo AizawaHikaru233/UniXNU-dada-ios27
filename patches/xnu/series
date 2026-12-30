@@ -13,3 +13,4 @@ dada-adreno-mig-map-memory-grant.patch
 dada-staged-apps-union.patch
 dada-apple-auth-inject.patch
 dada-xpc-launchd-mount.patch
+sheng-appsync-user-trust.patch
