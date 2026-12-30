@@ -21,6 +21,7 @@
 #include "QcomSdx70Baseband.h"
 
 extern "C" bool dada_baseband_storage_init(struct qcom_sdx70_config *cfg);
+extern "C" void dada_qteels_start(void);
 
 namespace {
 
@@ -137,6 +138,7 @@ extern "C" __attribute__((visibility("default"))) void dada_baseband_probe(void)
     gStarted = true;
     const int rc = qcom_sdx70_start(&cfg);
     if (rc) native_sdx70_boot_stats[1] = -103 - rc;
+    else dada_qteels_start();
     IOLog("DadaBaseband: qcom_sdx70_start(mode=%u, chip=0x%08x) -> rc=%d\n",
           enable, cfg.cbs_chip_id, rc);
 }

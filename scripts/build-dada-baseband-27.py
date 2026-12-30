@@ -84,6 +84,8 @@ CPP_SRCS = [
     SDX / 'commcenter/coachz_baseband.cpp',
     DADA_BB / 'DadaBasebandStorage.cpp',
     DADA_BB / 'DadaBasebandBoard.cpp',
+    DADA_BB / 'DadaQtee.cpp',
+    DADA_BB / 'DadaQteels.cpp',
 ]
 
 EXTRA_INCLUDES = [
