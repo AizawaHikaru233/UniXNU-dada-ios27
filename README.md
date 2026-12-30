@@ -32,14 +32,14 @@ Status reflects the current source tree and commit history in this repository. S
 | Feature | Implementation in repo | Notes |
 | --- | --- | --- |
 | Storage & Root | `drivers/ShengUfs`, `package/SourceStorage.cpp`, `scripts/prepare-fuxi-root-policies.py`, `scripts/prepare-fuxi-data-seed.py` | SM8750 UFS LUN 0 (`unixnu` GPT partition), `SHNGROOT` v2 verified root (`OS.vroot` / `SystemOS.vroot`), persistent APFS Data volume (default 96 GiB) |
-| CPU & DVFS | `ArmCpu`, `package/DadaCpuFreq.cpp`, `package/QcomRpmh.c` | 4 KiB `arm64e`, boot-arg `dadacpu=2 dadacpumax=2800` |
-| Display | `package/DadaDpu12Backend.cpp`, `package/LegacyDisplayProbe.cpp`, `package/DadaDpuSurvey.cpp` | SM8750 DPU 12.0 scanout (`dpu=2 dpu-scanout=2 vsync=120 ca-triple-buffer=1`), MIPI DSI0 DCS backlight/power (`0x51`/`0x28`/`0x29`) and on-demand command sync |
-| GPU & Metal | `drivers/TurnipAdreno830`, `drivers/Adreno830`, `package/PaganiGpuBoard.cpp`, `scripts/build-dada-turnip830.py`, `scripts/build-dada-a830-metal.py` | Adreno 830 (`0x44050001`), GMU DCVS up to 734 MHz, TurnipMetal / `NativeAdrenoMetal.bundle` (`gpu.addon` + `owner-trust.bundle`) |
-| Touch & Buttons | `package/DadaSynapticsTouch.cpp`, `drivers/ShengHidInput`, `package/DadaButtonProbe.cpp`, `package/DadaHidButtons.cpp` | Synaptics S3910P TouchComm SPI digitizer (`1200x2670`), PMIC buttons (`hold`, `voldown`, `volup`) via V57AP `IOHIDFamily` |
+| CPU & DVFS | `ArmCpu`, `package/DadaCpuFreq.cpp`, `package/QcomRpmh.c`, `soc/sm8750/dts/sm8750.dtsi` | 4 KiB `arm64e`, SM8750 Oryon 6E (3.53 GHz) + 2P (4.32 GHz) topology with 12 MiB L2, 25 ms load-based DVFS governor + touch boost + max DDR/LLCC RPMh BCM votes (`dadacpu=2 dadacpumax=4400`) |
+| Display | `package/DadaDpu12Backend.cpp`, `package/LegacyDisplayProbe.cpp`, `package/DadaDpuSurvey.cpp` | SM8750 DPU 12.0 scanout (`dpu=2 dpu-scanout=2 vsync=120 ca-triple-buffer=1`), MDSS SPI 83 hardware VBlank (`TEAR_RD_PTR`) IRQ, TE-aligned pipelined latch, per-surface GPU fence sync, and MIPI DSI0 DCS backlight/power (`0x51`/`0x28`/`0x29`) |
+| GPU & Metal | `drivers/TurnipAdreno830`, `drivers/Adreno830`, `package/PaganiGpuBoard.cpp`, `scripts/build-dada-turnip830.py`, `scripts/build-dada-a830-metal.py` | Adreno 830 (`0x44050001`), GMU DCVS (`pagani-gpu-dcvs=1 pagani-gpu-dcvs-min=525`) with per-frame load tracking, IRQ display-wake, per-surface non-blocking fence query, and TurnipMetal / `NativeAdrenoMetal.bundle` (`gpu.addon` + `owner-trust.bundle`) |
+| Touch & Buttons | `package/DadaSynapticsTouch.cpp`, `drivers/ShengHidInput`, `package/DadaButtonProbe.cpp`, `package/DadaHidButtons.cpp` | Synaptics S3910P TouchComm SPI digitizer (`1200x2670`) with CPU touch boost, PMIC buttons (`hold`, `voldown`, `volup`) via V57AP `IOHIDFamily` |
 | USB & Remote | `package/DadaUsbDwc3.cpp`, `package/DadaUsbProbe.cpp`, `scripts/build-dada-usb-27.py`, `tools/dadaremote/` | SM8750 DWC3 USB Device Mode (`AppleUSBXDCI` + `usbmuxd`) with hot-replug watchdog (`usb-hotplug=1`), plus `dada-remoted` (`K90M` v1 live scanout mirror, HID touch, root console, file transfer, 1-click fastboot) |
-| Wi-Fi | `drivers/DadaWifi` | WCN7860 (`17cb:110e`) PCIe0 + SMMU + MHI/QMI/WMI, BSD `en0` (`IO80211Interface`), in-kernel WPA/WPA2-Personal handshake and IPv4 DHCP (`sm8750-wifi=8`) |
-| Battery & Thermal | `package/DadaBatteryThermal.cpp` | TI BQ27Z561 fuel gauge (I2C `0x55`, GPIO 52/53) + USB VBUS status publishing `AppleSmartBattery`, plus Qualcomm TSENS0..3 v2 thermal monitor |
-| KeyStore & Apple Services | `package/KeyStoreProbe.cpp`, `patches/xnu/dada-apple-auth-inject.patch`, `patches/xnu/dada-staged-apps-union.patch` | `AppleKeyStoreState` (`aks-data-identity=2`), `AppleAuthStore` 48-daemon injection (`unixnu-anisetted` + `unixnu-sapd`), `/Applications` union mount (`staged-apps=1`) |
+| Wi-Fi | `drivers/DadaWifi` | WCN7860 (`17cb:110e`) PCIe0 + SMMU + MHI/QMI/WMI, BSD `en0` (`IO80211Interface`, default MTU `1460` / `SIOCSIFMTU`), in-kernel WPA/WPA2-Personal handshake and IPv4 DHCP (`sm8750-wifi=8`) |
+| Battery, Charging & Thermal | `package/DadaBatteryThermal.cpp`, `drivers/DadaBaseband/DadaAdspCharger.cpp` | TI BQ27Z561 fuel gauge (I2C `0x55`, GPIO 52/53) + USB VBUS status publishing `AppleSmartBattery`, Qualcomm TSENS0..3 v2 thermal monitor, plus experimental ADSP (`adsp_dtb` PAS 36 + `adsp` PAS 1) + Xiaomi MCA (`0x800a`) Buck/PD/PPS/QC charger driver (WIP, `dada-baseband=1`) |
+| KeyStore & Apple Services | `package/KeyStoreProbe.cpp`, `patches/xnu/dada-apple-auth-inject.patch`, `patches/xnu/dada-staged-apps-union.patch`, `patches/xnu/sheng-appsync-user-trust.patch` | `AppleKeyStoreState` (`aks-data-identity=2`), `AppleAuthStore` 48-daemon injection (`unixnu-anisetted` + `unixnu-sapd`), `/Applications` union mount (`staged-apps=1`), and user `.app` ad-hoc trust (`appsync=1`) |
 | Cellular Baseband (WIP) | `drivers/DadaBaseband/`, `scripts/build-dada-baseband-27.py`, `docs/BASEBAND-SM8750.md` | SM8750 X80 MPSS + IPA v5.5 / GSI 3.0 hardware map, dual-partition UFS (`modemfirmware_a/b` + `modem_a/b`) & RAM-shadowed RMTFS adapter for `QcomSdx70Baseband` (`Mav25` / DSDS, opt-in `dada-baseband=1`) |
 | Bluetooth / Audio | Not implemented | `package/BluetoothFirmware.{c,h}` exists as firmware helper only; audio bring-up is not implemented |
 
@@ -85,6 +85,7 @@ UniXNU-dada-ios27/
   drivers/
     Adreno830/                   # Adreno 830 kernel driver sources
     AdrenoMetal/                 # Legacy placeholder/integration directory
+    DadaBaseband/                # SM8750 X80 MPSS/IPA/RMTFS/QTEE + ADSP MCA charger driver
     DadaWifi/                    # WCN7860 Wi-Fi driver
     ShengHidInput/               # HID input driver adaptation
     ShengUfs/                    # SM8750 UFS driver adaptation

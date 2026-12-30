@@ -32,14 +32,14 @@
 | 功能 | 仓库内实现 | 说明 |
 | --- | --- | --- |
 | 存储与根卷 | `drivers/ShengUfs`、`package/SourceStorage.cpp`、`scripts/prepare-fuxi-root-policies.py`、`scripts/prepare-fuxi-data-seed.py` | SM8750 UFS LUN 0（`unixnu` GPT 分区）、`SHNGROOT` v2 校验根卷（`OS.vroot` / `SystemOS.vroot`）、持久化 APFS Data 卷（默认 96 GiB） |
-| CPU 与调频 | `ArmCpu`、`package/DadaCpuFreq.cpp`、`package/QcomRpmh.c` | 4 KiB `arm64e`，启动参数 `dadacpu=2 dadacpumax=2800` |
-| 显示 | `package/DadaDpu12Backend.cpp`、`package/LegacyDisplayProbe.cpp`、`package/DadaDpuSurvey.cpp` | SM8750 DPU 12.0 扫描输出（`dpu=2 dpu-scanout=2 vsync=120 ca-triple-buffer=1`）、MIPI DSI0 DCS 背光/锁屏控制（`0x51`/`0x28`/`0x29`）与按需命令模式同步 |
-| GPU 与 Metal | `drivers/TurnipAdreno830`、`drivers/Adreno830`、`package/PaganiGpuBoard.cpp`、`scripts/build-dada-turnip830.py`、`scripts/build-dada-a830-metal.py` | Adreno 830（`0x44050001`），GMU DCVS 最高 734 MHz，TurnipMetal / `NativeAdrenoMetal.bundle`（`gpu.addon` + `owner-trust.bundle`） |
-| 触控与按键 | `package/DadaSynapticsTouch.cpp`、`drivers/ShengHidInput`、`package/DadaButtonProbe.cpp`、`package/DadaHidButtons.cpp` | Synaptics S3910P TouchComm SPI 触控（`1200x2670`）、PMIC 按键（`hold`、`voldown`、`volup`），接入 V57AP `IOHIDFamily` |
+| CPU 与调频 | `ArmCpu`、`package/DadaCpuFreq.cpp`、`package/QcomRpmh.c`、`soc/sm8750/dts/sm8750.dtsi` | 4 KiB `arm64e`，SM8750 Oryon 6E（3.53 GHz）+ 2P（4.32 GHz）拓扑与 12 MiB L2，25 ms 动态负载调频 + 触控提频 + DDR/LLCC 满带宽 RPMh BCM 投票（`dadacpu=2 dadacpumax=4400`） |
+| 显示 | `package/DadaDpu12Backend.cpp`、`package/LegacyDisplayProbe.cpp`、`package/DadaDpuSurvey.cpp` | SM8750 DPU 12.0 扫描输出（`dpu=2 dpu-scanout=2 vsync=120 ca-triple-buffer=1`），MDSS SPI 83 硬件 VBlank（`TEAR_RD_PTR`）中断、TE 对齐流水线提交、按表面 GPU fence 同步与 MIPI DSI0 DCS 背光/锁屏控制（`0x51`/`0x28`/`0x29`） |
+| GPU 与 Metal | `drivers/TurnipAdreno830`、`drivers/Adreno830`、`package/PaganiGpuBoard.cpp`、`scripts/build-dada-turnip830.py`、`scripts/build-dada-a830-metal.py` | Adreno 830（`0x44050001`），GMU DCVS（`pagani-gpu-dcvs=1 pagani-gpu-dcvs-min=525`）按帧负载调频、IRQ 显示唤醒、按表面非阻塞 fence 查询，TurnipMetal / `NativeAdrenoMetal.bundle`（`gpu.addon` + `owner-trust.bundle`） |
+| 触控与按键 | `package/DadaSynapticsTouch.cpp`、`drivers/ShengHidInput`、`package/DadaButtonProbe.cpp`、`package/DadaHidButtons.cpp` | Synaptics S3910P TouchComm SPI 触控（`1200x2670`）含 CPU 触控提频、PMIC 按键（`hold`、`voldown`、`volup`），接入 V57AP `IOHIDFamily` |
 | USB 与远控 | `package/DadaUsbDwc3.cpp`、`package/DadaUsbProbe.cpp`、`scripts/build-dada-usb-27.py`、`tools/dadaremote/` | SM8750 DWC3 USB 从模式（`AppleUSBXDCI` + `usbmuxd`）含热插拔自恢复看门狗（`usb-hotplug=1`），以及 `dada-remoted`（`K90M` v1 实时扫描输出投屏、HID 触控、root 终端、文件传输、一键进 fastboot） |
-| Wi-Fi | `drivers/DadaWifi` | WCN7860（`17cb:110e`）PCIe0 + SMMU + MHI/QMI/WMI，BSD `en0`（`IO80211Interface`），内核态 WPA/WPA2-Personal 握手与 IPv4 DHCP（`sm8750-wifi=8`） |
-| 电池与温控 | `package/DadaBatteryThermal.cpp` | TI BQ27Z561 电量计（I2C `0x55`，GPIO 52/53）+ USB VBUS 外接电源状态发布 `AppleSmartBattery` + 高通 TSENS0..3 v2 温度监控 |
-| KeyStore 与 Apple 服务 | `package/KeyStoreProbe.cpp`、`patches/xnu/dada-apple-auth-inject.patch`、`patches/xnu/dada-staged-apps-union.patch` | `AppleKeyStoreState`（`aks-data-identity=2`）、`AppleAuthStore` 48 守护进程注入（`unixnu-anisetted` + `unixnu-sapd`）、`/Applications` 联合挂载（`staged-apps=1`） |
+| Wi-Fi | `drivers/DadaWifi` | WCN7860（`17cb:110e`）PCIe0 + SMMU + MHI/QMI/WMI，BSD `en0`（`IO80211Interface`，默认 MTU `1460` / 支持 `SIOCSIFMTU`），内核态 WPA/WPA2-Personal 握手与 IPv4 DHCP（`sm8750-wifi=8`） |
+| 电池、充电与温控 | `package/DadaBatteryThermal.cpp`、`drivers/DadaBaseband/DadaAdspCharger.cpp` | TI BQ27Z561 电量计（I2C `0x55`，GPIO 52/53）+ USB VBUS 外接电源状态发布 `AppleSmartBattery` + 高通 TSENS0..3 v2 温度监控，以及实验性 ADSP（`adsp_dtb` PAS 36 + `adsp` PAS 1）+ 小米 MCA（`0x800a`）Buck/PD/PPS/QC 充电驱动（开发中，`dada-baseband=1`） |
+| KeyStore 与 Apple 服务 | `package/KeyStoreProbe.cpp`、`patches/xnu/dada-apple-auth-inject.patch`、`patches/xnu/dada-staged-apps-union.patch`、`patches/xnu/sheng-appsync-user-trust.patch` | `AppleKeyStoreState`（`aks-data-identity=2`）、`AppleAuthStore` 48 守护进程注入（`unixnu-anisetted` + `unixnu-sapd`）、`/Applications` 联合挂载（`staged-apps=1`）与用户 `.app` 自签名信任（`appsync=1`） |
 | 蜂窝基带（开发中） | `drivers/DadaBaseband/`、`scripts/build-dada-baseband-27.py`、`docs/BASEBAND-SM8750.md` | SM8750 X80 MPSS + IPA v5.5 / GSI 3.0 硬件映射、双分区 UFS（`modemfirmware_a/b` + `modem_a/b`）与纯内存影子 RMTFS 适配器，对接 `QcomSdx70Baseband`（`Mav25` / 双卡 DSDS，`dada-baseband=1` 可选开启） |
 | 蓝牙 / 音频 | 尚未实现 | 仅存在 `package/BluetoothFirmware.{c,h}` 固件辅助代码；音频尚未适配 |
 
@@ -85,6 +85,7 @@ UniXNU-dada-ios27/
   drivers/
     Adreno830/                   # Adreno 830 内核驱动源码
     AdrenoMetal/                 # 旧版占位/集成目录
+    DadaBaseband/                # SM8750 X80 MPSS/IPA/RMTFS/QTEE 与 ADSP MCA 充电驱动
     DadaWifi/                    # WCN7860 Wi-Fi 驱动
     ShengHidInput/               # HID 输入驱动适配
     ShengUfs/                    # SM8750 UFS 驱动适配
