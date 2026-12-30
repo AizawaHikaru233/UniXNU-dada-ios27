@@ -4,10 +4,13 @@
 
 Compiles UniXNU/drivers/QcomSdx70Baseband parameterized with verified SM8750 (dada)
 hardware addresses from drivers/DadaBaseband/DadaBasebandMap.h plus
-DadaBasebandStorage.cpp and DadaBasebandBoard.cpp.
+DadaBasebandStorage.cpp and DadaBasebandBoard.cpp using the exact XNU kernel
+compile flags from IOPlatformExpert.cpo.json / arm_init.o.json.
 """
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -15,7 +18,7 @@ ROOT = Path.cwd().resolve()
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(ROOT / 'scripts'))
 
-from kernel_target import ARCH, IOS_VERSION, TRIPLE
+from kernel_target import ARCH, IOS_VERSION
 
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
 if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or BUILD != '24A446':
@@ -23,7 +26,10 @@ if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or BUILD != '24A446':
 
 OUT = ROOT / 'build/dada-baseband'
 OUT.mkdir(parents=True, exist_ok=True)
+OBJ = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
 SDX = ROOT / 'drivers/QcomSdx70Baseband'
+if not SDX.is_dir():
+    SDX = DEVICE.parent / 'UniXNU/drivers/QcomSdx70Baseband'
 DADA_BB = DEVICE / 'drivers/DadaBaseband'
 PKG = DEVICE / 'package'
 
@@ -48,8 +54,13 @@ SM8750_DEFINES = [
     '-DQCOM_IPA_V55_IMEM_ADDR=0x14683000u',
     '-DQCOM_IPA_V55_SMEM_SIZE=0x0000D800u',
     '-DQCOM_IPA_V55_SPI_IPA=655u',
+    # Namespace the 3 ArmSmmu4K helpers already exported by libAdreno830.a
+    '-DArmSmmu4KEncodeContext=Sdx70ArmSmmu4KEncodeContext',
+    '-DArmSmmu4KSyncContextTlb=Sdx70ArmSmmu4KSyncContextTlb',
+    '-DArmSmmu4KSyncContextTlbPages=Sdx70ArmSmmu4KSyncContextTlbPages',
 ]
 
+# QcomRpmh.c is omitted because libDadaUsb.a already links package/QcomRpmh.c.
 C_SRCS = [
     SDX / 'ipa/QcomIpaSmmu.c',
     SDX / 'ipa/ArmSmmu4K.c',
@@ -63,18 +74,19 @@ C_SRCS = [
     SDX / 'transport/QcomQmp.c',
     SDX / 'transport/QcomQrtr.c',
     SDX / 'transport/QcomRmtfs.c',
-    SDX / 'transport/QcomRpmh.c',
     SDX / 'transport/QcomSmem.c',
+    SDX / 'transport/QcomSmp2p.c',
     SDX / 'transport/QcomTftp.c',
 ]
 
 CPP_SRCS = [
     SDX / 'transport/QcomSdx70Mpss.cpp',
+    SDX / 'commcenter/coachz_baseband.cpp',
     DADA_BB / 'DadaBasebandStorage.cpp',
     DADA_BB / 'DadaBasebandBoard.cpp',
 ]
 
-INCLUDES = [
+EXTRA_INCLUDES = [
     f'-I{SDX / "include"}',
     f'-I{SDX / "ipa"}',
     f'-I{SDX / "transport"}',
@@ -82,31 +94,65 @@ INCLUDES = [
     f'-I{SDX / "commcenter"}',
     f'-I{DADA_BB}',
     f'-I{PKG}',
-    f'-I{ROOT / "xnu/osfmk"}',
-    f'-I{ROOT / "xnu/bsd"}',
-    f'-I{ROOT / "xnu/iokit"}',
-    f'-I{ROOT / "xnu/libkern"}',
-    f'-I{ROOT / "xnu/EXTERNAL_HEADERS"}',
 ]
 
 
+def strip_flags(rec):
+    args = rec['arguments']
+    src_file = rec.get('file', '')
+    out = []
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a in ('-c', '-o', '-MF', '-MT', '-MQ', '-MJ'):
+            skip = True
+            continue
+        if a in ('-MD', '-MMD', '-MP', '-Werror') or a.startswith('-Werror='):
+            continue
+        if a == src_file or a.endswith('.c') or a.endswith('.cpp'):
+            continue
+        out.append(a)
+    return out
+
+
 def main():
+    cxx_rec = json.loads((OBJ / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+    c_rec = json.loads((OBJ / 'osfmk/DEVELOPMENT/arm_init.o.json').read_text().strip().rstrip(','))
+    cxx_base = strip_flags(cxx_rec)
+    c_base = strip_flags(c_rec)
+
+    which_objcopy = shutil.which('llvm-objcopy')
+    llvm_objcopy = Path(which_objcopy) if which_objcopy else Path(
+        subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()
+    ) / 'bin/llvm-objcopy'
+
     objs = []
-    common = [
-        'xcrun', 'clang', '-target', TRIPLE, '-DKERNEL', '-DKERNEL_PRIVATE',
-        '-DXNU_KERNEL_PRIVATE', '-O2', '-fno-common', '-ffreestanding',
-        *SM8750_DEFINES, *INCLUDES,
-    ]
     for src in C_SRCS:
         obj = OUT / f'{src.stem}.o'
-        subprocess.run([*common, '-std=c11', '-c', str(src), '-o', str(obj)], check=True)
+        cmd = [*c_base, *SM8750_DEFINES, *EXTRA_INCLUDES, '-Wno-unused-function', '-Wno-unused-parameter',
+               '-c', str(src), '-o', str(obj)]
+        subprocess.run(cmd, cwd=c_rec['directory'], check=True)
         objs.append(obj)
+
     for src in CPP_SRCS:
         obj = OUT / f'{src.stem}.o'
-        subprocess.run([*common, '-std=c++17', '-fno-exceptions', '-fno-rtti',
-                        '-c', str(src), '-o', str(obj)], check=True)
+        cmd = [*cxx_base, *SM8750_DEFINES, *EXTRA_INCLUDES, '-Wno-unused-function', '-Wno-unused-parameter',
+               '-Wno-sign-compare', '-c', str(src), '-o', str(obj)]
+        subprocess.run(cmd, cwd=cxx_rec['directory'], check=True)
+        if src.name == 'coachz_baseband.cpp':
+            subprocess.run([
+                str(llvm_objcopy),
+                '--remove-section=__DATA,__mod_init_func',
+                '--globalize-symbol=__GLOBAL__sub_I_coachz_baseband.cpp',
+                str(obj),
+            ], check=True)
         objs.append(obj)
+
     archive = OUT / 'libDadaBaseband.a'
+    if archive.exists():
+        archive.unlink()
     subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *[str(o) for o in objs]], check=True)
     print(f'Built {archive} ({archive.stat().st_size} bytes, {len(objs)} objects)')
 

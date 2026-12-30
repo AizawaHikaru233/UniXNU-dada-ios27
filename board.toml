@@ -54,6 +54,7 @@ archives = [
   "device:scripts/build-dada-turnip830.py",
   "device:scripts/build-dada-touch-hid-27.py",
   "device:scripts/build-dada-usb-27.py",
+  "device:scripts/build-dada-baseband-27.py",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 

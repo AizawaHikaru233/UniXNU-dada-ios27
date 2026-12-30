@@ -21,11 +21,11 @@ namespace {
 bool gStarted = false;
 
 bool dadaSmmuLock(void *) {
-    return apps_smmu_lock();
+    return (&sm8550_apps_smmu_lock != nullptr) ? sm8550_apps_smmu_lock() : true;
 }
 
 void dadaSmmuUnlock(void *) {
-    apps_smmu_unlock();
+    if (&sm8550_apps_smmu_unlock != nullptr) sm8550_apps_smmu_unlock();
 }
 
 } /* namespace */

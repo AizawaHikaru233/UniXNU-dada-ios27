@@ -57,6 +57,7 @@ extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
 extern "C" void dada_usb_probe(void);
 extern "C" void dada_wifi_probe(void);
+extern "C" void dada_baseband_probe(void) __attribute__((weak_import));
 extern "C" size_t dada_usb_snap_line(char *out, size_t cap);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
 extern "C" int32_t native_gpu_zap[8];
@@ -1362,6 +1363,7 @@ void native_legacy_display_late_probe(void) {
                         native_hid_input_probe();
                         dada_usb_probe();
                         dada_wifi_probe();
+                        if (&dada_baseband_probe) dada_baseband_probe();
                         return;
                     }
                 }
