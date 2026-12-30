@@ -31,18 +31,24 @@ Verified from `dada_images_OS4.0.4.0.XOCCNXM` fastboot package:
 - **`MODEM-FW.bin` (`modem_fw_a`/`modem_fw_b`)**: separate partition carrying MPSS `modem.mdt`, `modem_dtb.mdt`, and carrier MBN configs.
 - **EFS/NV (`modemst1`/`modemst2`/`fsc`/`fsg`)**: read into RAM shadow for RMTFS (`0x400000`); never written back to UFS flash.
 
-## 3. Bring-Up Phases
+## 3. Verified Bring-Up Status on Xiaomi 15 Hardware
 
-1. **Phase 1 (Control Plane + Dual-SIM Recognition)**:
-   - Parameterize SM8750 addresses in `QcomSdx70Mpss.cpp` using `DadaBasebandMap.h`.
-   - Wire `qcom_sdx70_fw_ops` + `qcom_sdx70_rmtfs_ops` + `qcom_sdx70_tftp_ops` onto `ShengUfs` (`modem_a`/`modem_b` + RAM-shadowed `modemst1/2/fsc/fsg`).
-   - Boot `PAS 0x26` (`modem_dtb.mdt`) + `PAS 4` (`modem.mdt`) -> bring up GLINK `IPCRTR` -> QRTR -> ServReg + RMTFS + TFTP -> publish `V57AP` `Mav25` CommCenter bridge (`pdp_ip0..3` + DSDS SIM1/SIM2).
-2. **Phase 2 (IPA v5.5 Data Plane)**:
-   - Boot `PAS 0x0F` (`ipa_fws.mdt`), map `SID 0x4A0` on `apps_smmu@15000000`, complete QMI `0x31` handshake, and start `QcomCellularAgent` (`SCDynamicStore` routing for `pdp_ip0`).
+1. **Control Plane + Dual-SIM Recognition (VERIFIED)**:
+   - Parameterized SM8750 addresses via `DadaBasebandMap.h` (`LOW_META_BASE=0xD0000000`, `RMTFS=0xD0400000`, dual DSM assign, `V57AP` `IODeviceTree:/baseband` + lowercase `"mav25"`).
+   - Dual-partition UFS mount (`modemfirmware_a/b` + `modem_a/b` via `fat_mount_prefix`) with strictly RAM-shadowed RMTFS (`modemst1/2/fsc/fsg` read-only on flash).
+   - Both physical SIM slots (`Unicom_cn` + `ChinaTelecom_USIM_cn`) reach `USIM READY` and register LTE (`CS+PS` via VoPS domain promotion), displaying live dual-SIM signal bars and receiving SMS / voice calls.
+2. **Smart Transmit License Bridge (VERIFIED >635s uptime, `mpss_crash=none`)**:
+   - `drivers/DadaBaseband/DadaQtee.cpp` + `DadaQteels.cpp`: implements QTEE `ShmBridge` + `SMCInvoke` + QSEE listeners (`RPMB 0x2000` via `ShengUfs`, read-only `persist` ext4 `FS 0x0a`, `TIME 0x0b`) + `CPFM (UID 119)` + QRTR `qteels_v01` (`0x423 / 1059`).
+   - Worker starts after MPSS GLINK comes up (avoiding `PAS_INIT_IMAGE` `EBUSY` SMC race), eliminating the 217-second `rtsar_framework.c:3546` assertion.
+3. **IPA v5.5 Data Plane & Native `launchd` `qcom-cellular` (VERIFIED)**:
+   - `patches/xnu/dada-xpc-launchd-mount.patch` overlays `/private/var/ngpu/xpc` onto `/System/Library/xpc` so PID 1 `launchd` starts `org.unixnu.qcom.cellular` in the root system bootstrap namespace.
+   - `qcom-cellular` stages `Mav25-2.10.04.Release.bbfw` into `/private/preboot/` and publishes `pdp_ip0` IPv4 + carrier DNS into `SCDynamicStore` (`primary=1 dns_match=1`), verified with Safari & App Store over cellular (`3408+` RX / `2911+` TX packets, `0` errors).
 
-## 3. Host Verification
+## 4. Host Verification
 
 ```sh
 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
   drivers/DadaBaseband/test_dada_baseband_map.c -o /tmp/test_dada_bb && /tmp/test_dada_bb
+clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -Idrivers/DadaBaseband drivers/DadaBaseband/test_dada_qteels.c -o /tmp/test_dada_qteels && /tmp/test_dada_qteels
 ```

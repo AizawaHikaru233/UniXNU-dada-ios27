@@ -123,6 +123,8 @@ void qteelsWorker(void *, wait_result_t) {
 
 } /* namespace */
 
+extern "C" __attribute__((visibility("default"))) void dada_qteels_link_anchor(void) {}
+
 extern "C" __attribute__((visibility("default"))) void dada_qteels_start(void) {
     if (!gLock) gLock = IOLockAlloc();
     if (!gLock) return;

@@ -1,0 +1,29 @@
+Overlay /private/var/ngpu/xpc over /System/Library/xpc when present so launchd
+loads owner-signed launchd.plist (e.g. org.unixnu.qcom.cellular) directly under
+PID 1 root system bootstrap.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8782,6 +8782,21 @@
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
++	{
++		static const char xpc_source[] = "/private/var/ngpu/xpc", xpc_point[] = "/System/Library/xpc";
++		static volatile int xpc_stage, xpc_status;
++		vnode_t xvp = NULLVP;
++		if (vnode_lookup(xpc_source, 0, &xvp, vfs_context_current()) == 0) {
++			bool is_dir = (vnode_vtype(xvp) == VDIR);
++			vnode_put(xvp);
++			if (is_dir) {
++				native_gpu_addon_mount(p, scratch, 0x600, xpc_source, sizeof(xpc_source),
++				    xpc_point, sizeof(xpc_point), "/System/Library/xpc/extensions.plist",
++				    "/System/Library/xpc/launchd.plist", &xpc_stage, &xpc_status);
++				printf("[dada-xpc-mount] xpc mount stage=%d status=%d\n", xpc_stage, xpc_status);
++			}
++		}
++	}
+ }
+ 
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
