@@ -22,6 +22,7 @@
 
 extern "C" bool dada_baseband_storage_init(struct qcom_sdx70_config *cfg);
 extern "C" void dada_qteels_link_anchor(void);
+extern "C" void dada_adsp_charger_probe(void);
 
 namespace {
 
@@ -39,6 +40,7 @@ void dadaSmmuUnlock(void *) {
 } /* namespace */
 
 extern "C" __attribute__((visibility("default"))) void dada_baseband_probe(void) {
+    dada_adsp_charger_probe();
     if (gStarted) return;
     unsigned enable = 0;
     PE_parse_boot_argn("dada-baseband", &enable, sizeof(enable));

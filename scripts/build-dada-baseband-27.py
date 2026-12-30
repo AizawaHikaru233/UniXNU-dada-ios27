@@ -86,6 +86,7 @@ CPP_SRCS = [
     DADA_BB / 'DadaBasebandBoard.cpp',
     DADA_BB / 'DadaQtee.cpp',
     DADA_BB / 'DadaQteels.cpp',
+    DADA_BB / 'DadaAdspCharger.cpp',
 ]
 
 EXTRA_INCLUDES = [
@@ -96,6 +97,7 @@ EXTRA_INCLUDES = [
     f'-I{SDX / "commcenter"}',
     f'-I{DADA_BB}',
     f'-I{PKG}',
+    f'-I{DEVICE / "drivers/TurnipAdreno830/adreno830/platform/sm8750"}',
 ]
 
 
