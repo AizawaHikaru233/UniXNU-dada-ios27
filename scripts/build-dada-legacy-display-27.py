@@ -634,6 +634,7 @@ _strong_in_support = {
     'dada_turnip_query_surface_fence', 'dada_turnip_wait_surface_phys', 'dada_turnip_take_frame_prof',
     'qcom_dsi_backlight_display_power', 'native_backlight_stats',
     'sheng_thermal_row', 'sheng_thermal_pressure_level', 'native_charger_stats',
+    'dada_tsens_c0_dc', 'dada_tsens_c1_dc', 'dada_batt_temp_cc',
 }
 _seen_weak = set(_strong_in_support)
 _weak_lines = [

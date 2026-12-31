@@ -1,0 +1,121 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -168,6 +168,31 @@
+ TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
+ 
+ #define         SCHED_POLL_YIELD_SHIFT          4               /* 1/16 */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++static inline int
++dada_pick_idle_cpu(thread_t thread, uint64_t map, int last_chosen, bool use_next)
++{
++	const uint64_t prime_mask = (UINT64_C(1) << 6) | (UINT64_C(1) << 7);
++	const uint64_t med_mask = 0x3full;
++	const bool is_bg = (thread != THREAD_NULL) &&
++	    (thread->th_sched_bucket == TH_BUCKET_SHARE_BG ||
++	     thread->th_sched_bucket == TH_BUCKET_SHARE_UT);
++	if (!is_bg && (map & prime_mask) != 0) {
++		return lsb_first(map & prime_mask);
++	}
++	if (is_bg && (map & med_mask) != 0) {
++		return lsb_first(map & med_mask);
++	}
++	if (use_next) {
++		int cpuid = lsb_next(map, last_chosen);
++		if (cpuid >= 0) {
++			return cpuid;
++		}
++	}
++	return lsb_first(map);
++}
++#endif
++
+ int             sched_poll_yield_shift = SCHED_POLL_YIELD_SHIFT;
+ 
+ uint64_t        max_poll_computation;
+@@ -5219,10 +5244,14 @@
+ 		/*
+ 		 * Look at the preferred cores first.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		int cpuid = dada_pick_idle_cpu(thread, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
++#else
+ 		int cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
+ 		if (cpuid < 0) {
+ 			cpuid = lsb_first(preferred_idle_map);
+ 		}
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			pset->cpu_preferred_last_chosen = cpuid;
+@@ -5234,10 +5263,14 @@
+ 		 */
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++			cpuid = dada_pick_idle_cpu(thread, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
++#else
+ 			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+ 			if (cpuid < 0) {
+ 				cpuid = lsb_first(non_avoided_idle_map);
+ 			}
++#endif
+ 			if (cpuid >= 0) {
+ 				processor = processor_array[cpuid];
+ 				pset->cpu_preferred_last_chosen = cpuid;
+@@ -5248,7 +5281,11 @@
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		cpuid = dada_pick_idle_cpu(thread, idle_map, -1, false);
++#else
+ 		cpuid = lsb_first(idle_map);
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -3336,6 +3336,28 @@
+ 
+ #endif /* !SCHED_TEST_HARNESS */
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !CONFIG_SCHED_EDGE
++static bool
++dada_clutch_thread_avoid_processor(processor_t processor, thread_t thread, __unused ast_t reason)
++{
++	if (processor == PROCESSOR_NULL || thread == THREAD_NULL || processor->first_timeslice) {
++		return false;
++	}
++	const bool is_bg = (thread->th_sched_bucket == TH_BUCKET_SHARE_BG ||
++	    thread->th_sched_bucket == TH_BUCKET_SHARE_UT);
++	const uint64_t prime_mask = (UINT64_C(1) << 6) | (UINT64_C(1) << 7);
++	const uint64_t med_mask = 0x3full;
++	const uint64_t idle = os_atomic_load(&processor->processor_set->cpu_state_map[PROCESSOR_IDLE], relaxed);
++	if (!is_bg && processor->cpu_id < 6 && (idle & prime_mask) != 0) {
++		return true;
++	}
++	if (is_bg && processor->cpu_id >= 6 && (idle & med_mask) != 0) {
++		return true;
++	}
++	return false;
++}
++#endif
++
+ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	.sched_name                                     = "clutch",
+ 	.init                                           = sched_clutch_init,
+@@ -3356,8 +3378,13 @@
+ 	.processor_runq_count                           = sched_clutch_runq_count,
+ 	.processor_bound_count                          = sched_clutch_processor_bound_count,
+ 	.multiple_psets_enabled                         = TRUE,
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !CONFIG_SCHED_EDGE
++	.avoid_processor_enabled                        = TRUE,
++	.thread_avoid_processor                         = dada_clutch_thread_avoid_processor,
++#else
+ 	.avoid_processor_enabled                        = FALSE,
+ 	.thread_avoid_processor                         = NULL,
++#endif
+ 	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
+ 	.cpu_init_completed                             = NULL,
+ 	.thread_eligible_for_pset                       = NULL,

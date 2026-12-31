@@ -27,6 +27,9 @@ void sheng_thermal_probe(void);
 void sheng_thermal_level_probe(void);
 unsigned sheng_thermal_row(unsigned index, char *row, unsigned size);
 volatile uint32_t sheng_thermal_pressure_level = 0;
+volatile int32_t dada_tsens_c0_dc = 300;
+volatile int32_t dada_tsens_c1_dc = 300;
+volatile int32_t dada_batt_temp_cc = 3000;
 volatile int32_t native_charger_stats[16] = {};
 bool dada_usb_is_plugged(void);
 }
@@ -63,11 +66,18 @@ public:
             }
         };
         if (online) {
-            const uint32_t absMa = ma > 0 ? uint32_t(ma) : 500u;
-            const uint32_t watts = (mv * absMa) / 1000000u;
-            add32(kIOPMPSAdapterDetailsFamilyKey, uint32_t(kIOPSFamilyCodeUSBHost));
-            add32(kIOPMPSAdapterDetailsVoltage, mv > 0 ? mv : 5000u);
-            add32(kIOPMPSAdapterDetailsAmperageKey, absMa);
+            const uint32_t vbusMv = (native_charger_stats[0] != 0 && native_charger_stats[4] >= 4000)
+                                    ? uint32_t(native_charger_stats[4]) : (mv > 0 ? mv : 5000u);
+            const uint32_t ibusMa = (native_charger_stats[0] != 0 && native_charger_stats[3] >= 500)
+                                    ? uint32_t(native_charger_stats[3])
+                                    : (native_charger_stats[0] != 0 && native_charger_stats[5] > 100
+                                       ? uint32_t(native_charger_stats[5])
+                                       : (ma > 0 ? uint32_t(ma) : 500u));
+            const uint32_t watts = uint32_t((uint64_t(vbusMv) * uint64_t(ibusMa) + 500000ULL) / 1000000ULL);
+            add32(kIOPMPSAdapterDetailsFamilyKey,
+                  vbusMv >= 7500u ? uint32_t(kIOPSFamilyCodeUSBAdapter) : uint32_t(kIOPSFamilyCodeUSBHost));
+            add32(kIOPMPSAdapterDetailsVoltage, vbusMv);
+            add32(kIOPMPSAdapterDetailsAmperageKey, ibusMa);
             add32(kIOPMPSAdapterDetailsWattsKey, watts > 0 ? watts : 5u);
             d->setObject("IsWireless", kOSBooleanFalse);
         } else {
@@ -85,6 +95,7 @@ public:
         setBatteryInstalled(true);
         setExternalConnected(external);
         setExternalChargeCapable(external);
+        setBoolProp("AppleRawExternalConnected", external);
         setIsCharging(charging);
         setBoolProp("FullyCharged", external && soc >= 100u);
         setCurrentCapacity(soc);
@@ -102,7 +113,31 @@ public:
         setBoolProp("AtCriticalLevel", soc <= 3u);
         setBoolProp("AtWarnLevel", soc <= 10u);
         setStrProp("DeviceName", "BQ27Z561-dada");
+        setStrProp("Serial", "DADA2700C987EFE8");
         publishAdapter(external, mv, ma);
+        // Publish ChargerData + BatteryData so iOS 27 powerd/SpringBoard refreshes status bar SOC & charging UI.
+        if (OSDictionary *cd = OSDictionary::withCapacity(3)) {
+            cd->setObject("IsCharging", charging ? kOSBooleanTrue : kOSBooleanFalse);
+            if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(0), 64)) { cd->setObject("NotChargingReason", n); n->release(); }
+            if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(0), 32)) { cd->setObject("SlowChargingReason", n); n->release(); }
+            if (const OSSymbol *sym = OSSymbol::withCString("ChargerData")) {
+                setPSProperty(sym, cd);
+                sym->release();
+            }
+            cd->release();
+        }
+        if (OSDictionary *bd = OSDictionary::withCapacity(5)) {
+            if (OSString *s = OSString::withCString("DADA2700C987EFE8")) { bd->setObject("Serial", s); s->release(); }
+            if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(soc), 32)) { bd->setObject("StateOfCharge", n); n->release(); }
+            if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(designMah), 32)) { bd->setObject("DesignCapacity", n); n->release(); }
+            if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(cycles), 32)) { bd->setObject("CycleCount", n); n->release(); }
+            if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(mv), 32)) { bd->setObject("Voltage", n); n->release(); }
+            if (const OSSymbol *sym = OSSymbol::withCString("BatteryData")) {
+                setPSProperty(sym, bd);
+                sym->release();
+            }
+            bd->release();
+        }
     }
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
@@ -153,6 +188,9 @@ struct DadaPowerCtx {
 
     // Last good battery reading (defaults safe if I2C NACKs before bus ready)
     bool haveGauge = false;
+    bool cpProbed = false;
+    uint8_t cpAddr = 0;
+    uint8_t cpId = 0;
     uint32_t i2cOk = 0;
     uint32_t i2cFail = 0;
     uint32_t soc = 75u;
@@ -260,6 +298,25 @@ static uint8_t i2cReadByte(bool sendAck) {
     return val;
 }
 
+static bool i2cReadReg8(uint8_t addr, uint8_t reg, uint8_t &out) {
+    if (!gPwr.tlmm.va) return false;
+    i2cStart();
+    if (!i2cWriteByte(uint8_t((addr << 1) | 0u))) { i2cStop(); return false; }
+    if (!i2cWriteByte(reg)) { i2cStop(); return false; }
+    odRelease(kPinSda);
+    IODelay(4);
+    if (!sclHighWait()) { i2cStop(); return false; }
+    IODelay(5);
+    odLow(kPinSda);
+    IODelay(5);
+    odLow(kPinScl);
+    IODelay(5);
+    if (!i2cWriteByte(uint8_t((addr << 1) | 1u))) { i2cStop(); return false; }
+    out = i2cReadByte(false);
+    i2cStop();
+    return true;
+}
+
 static bool bqRead16(uint8_t cmd, uint16_t &out) {
     if (!gPwr.tlmm.va) return false;
     i2cStart();
@@ -304,10 +361,12 @@ static void pollTsens() {
     if (validCount > 0 && maxDc > -1000) {
         gPwr.maxSocDc = maxDc;
         gPwr.validSensors = validCount;
+        __atomic_store_n(&dada_tsens_c0_dc, gTsens[0].maxDc, __ATOMIC_RELEASE);
+        __atomic_store_n(&dada_tsens_c1_dc, gTsens[1].maxDc, __ATOMIC_RELEASE);
         uint32_t level = 0;
-        if (maxDc >= 880) level = 3;
-        else if (maxDc >= 780) level = 2;
-        else if (maxDc >= 650) level = 1;
+        if (maxDc >= 960) level = 3;
+        else if (maxDc >= 900) level = 2;
+        else if (maxDc >= 750) level = 1;
         __atomic_store_n(&sheng_thermal_pressure_level, level, __ATOMIC_RELEASE);
         snprintf(gPwr.thermalRow, sizeof(gPwr.thermalRow),
                  "max=%d.%dC(lv=%u n=%u) t0=%d.%d t1=%d.%d t2=%d.%d t3=%d.%d",
@@ -336,7 +395,7 @@ static void pollBatteryAndPublish() {
         if (bqRead16(0x10u, rawRem) && rawRem <= 10000u) gPwr.remMah = rawRem;
         if (bqRead16(0x12u, rawFcc) && rawFcc >= 1000u && rawFcc <= 10000u) gPwr.fccMah = rawFcc;
         if (bqRead16(0x2au, rawCyc) && rawCyc <= 10000u) gPwr.cycles = rawCyc;
-        const bool usbPlugged = dada_usb_is_plugged();
+        const bool usbPlugged = dada_usb_is_plugged() || (native_charger_stats[0] != 0);
         const bool isChargingHw = (gPwr.ma > 20) || ((gPwr.flags & 0x0040u) == 0);
         gPwr.external = isChargingHw || usbPlugged;
         gPwr.charging = (isChargingHw || usbPlugged) && (gPwr.soc < 100u || gPwr.ma > 20);
@@ -344,20 +403,35 @@ static void pollBatteryAndPublish() {
         ++gPwr.i2cFail;
     }
 
+    if (!gPwr.cpProbed && gPwr.tlmm.va) {
+        gPwr.cpProbed = true;
+        uint8_t id = 0;
+        if (i2cReadReg8(0x6eu, 0x6eu, id)) {
+            gPwr.cpAddr = 0x6eu;
+            gPwr.cpId = id;
+        } else if (i2cReadReg8(0x6fu, 0x6eu, id)) {
+            gPwr.cpAddr = 0x6fu;
+            gPwr.cpId = id;
+        }
+        printf("[dada-cp] probe addr=%#x id=%#x\n", gPwr.cpAddr, gPwr.cpId);
+    }
+
     native_charger_stats[6] = int32_t(gPwr.soc);
     native_charger_stats[7] = gPwr.ma;
+    __atomic_store_n(&dada_batt_temp_cc, gPwr.tempCc, __ATOMIC_RELEASE);
 
     if (gPwr.batt) {
         AppleSmartBattery *b = gPwr.batt;
         b->publishState(gPwr.external, gPwr.charging, gPwr.soc, gPwr.mv, gPwr.ma,
                         gPwr.tempCc, gPwr.remMah, gPwr.fccMah, gPwr.designMah, gPwr.cycles);
 
-        char bdiag[160];
+        char bdiag[180];
         snprintf(bdiag, sizeof(bdiag),
-                 "gauge=%u(ok=%u fail=%u) soc=%u%% mv=%u ma=%d temp=%d.%02dC rem=%u/%u cyc=%u ext=%u chg=%u",
+                 "gauge=%u(ok=%u fail=%u) soc=%u%% mv=%u ma=%d temp=%d.%02dC rem=%u/%u cyc=%u ext=%u chg=%u cp=%#x/%#x",
                  gPwr.haveGauge ? 1u : 0u, gPwr.i2cOk, gPwr.i2cFail, gPwr.soc, gPwr.mv, gPwr.ma,
                  gPwr.tempCc / 100, (gPwr.tempCc >= 0 ? gPwr.tempCc : -gPwr.tempCc) % 100,
-                 gPwr.remMah, gPwr.fccMah, gPwr.cycles, gPwr.external ? 1u : 0u, gPwr.charging ? 1u : 0u);
+                 gPwr.remMah, gPwr.fccMah, gPwr.cycles, gPwr.external ? 1u : 0u, gPwr.charging ? 1u : 0u,
+                 gPwr.cpAddr, gPwr.cpId);
         b->setProperty("dada-battery-diag", bdiag);
         b->setProperty("dada-thermal-diag", gPwr.thermalRow);
         b->updateStatus();
@@ -368,7 +442,7 @@ static void powerPollTimer(thread_call_param_t, thread_call_param_t) {
     pollTsens();
     pollBatteryAndPublish();
     uint64_t deadline = 0;
-    clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+    clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
     thread_call_enter_delayed(gPwr.pollCall, deadline);
 }
 

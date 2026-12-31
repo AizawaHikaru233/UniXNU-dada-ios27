@@ -1,0 +1,29 @@
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -1185,6 +1185,10 @@
+ LEGACY_ARM_SYSCTL(neon, AdvSIMD);
+ LEGACY_ARM_SYSCTL(neon_hpfp, AdvSIMD_HPFPCvt);
+ LEGACY_ARM_SYSCTL(neon_fp16, FEAT_FP16);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++LEGACY_ARM_SYSCTL(AdvSIMD, AdvSIMD);
++LEGACY_ARM_SYSCTL(AdvSIMD_HPFPCvt, AdvSIMD_HPFPCvt);
++#endif
+ LEGACY_ARM_SYSCTL(armv8_crc32, FEAT_CRC32);
+ LEGACY_ARM_SYSCTL(armv8_gpi, FEAT_PACIMP);
+ LEGACY_ARM_SYSCTL(armv8_1_atomics, FEAT_LSE);
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -110,6 +110,13 @@
+ cpuid_get_cpufamily(void)
+ {
+ 	int cpufamily = 0;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (cpuid_info()->arm_info.arm_implementor == 0x51) {
++		uint32_t ov = CPUFAMILY_ARM_BLIZZARD_AVALANCHE;
++		(void)PE_parse_boot_argn("dada-cpufamily", &ov, sizeof(ov));
++		return (int)ov;
++	}
++#endif
+ 
+ 	switch (cpuid_info()->arm_info.arm_implementor) {
+ 	case CPU_VID_ARM:
