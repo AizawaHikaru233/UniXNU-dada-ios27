@@ -520,32 +520,32 @@ static void dadaCpuThread(void *param, wait_result_t) {
         __atomic_store_n(&gLastBusyPct, busyPct, __ATOMIC_RELAXED);
         const bool touchBoost = nowUs() < __atomic_load_n(&gInputBoostUntilUs, __ATOMIC_ACQUIRE);
 
-        // Per-cluster high-performance smartphone thermal ceiling:
-        //  - < 100C: step up 1 OPP / 50 ms (instant recovery to full 3532 / 4320 MHz)
-        //  - >= 103C: step down 1 OPP / 100 ms (floor L12: ~2918 / 3744 MHz)
-        //  - >= 108C: safety cap to L10 (~2400 / 3283 MHz) until < 102C
+        // Per-cluster high-performance smartphone thermal ceiling (SM8750 Oryon):
+        //  - < 103C: step up 1 OPP / 50 ms (fast recovery to full 3532 / 4320 MHz)
+        //  - >= 106C: step down 1 OPP / 100 ms (floor L14: ~3225 / 3955 MHz)
+        //  - >= 110C: safety cap to L11 (~2745 / 3513 MHz) until < 104C
         const int32_t tDc[2] = {
             (&dada_tsens_c0_dc) ? __atomic_load_n(&dada_tsens_c0_dc, __ATOMIC_ACQUIRE) : 300,
             (&dada_tsens_c1_dc) ? __atomic_load_n(&dada_tsens_c1_dc, __ATOMIC_ACQUIRE) : 300,
         };
         for (uint32_t d = 0; d < 2u && d < gDomains; ++d) {
-            const uint32_t hardFloor = (gDom[d].levels > 10u) ? 10u : 0u;
-            const uint32_t stepFloor = (gDom[d].levels > 12u) ? 12u : hardFloor;
-            if (tDc[d] >= 1080) {
+            const uint32_t hardFloor = (gDom[d].levels > 11u) ? 11u : 0u;
+            const uint32_t stepFloor = (gDom[d].levels > 14u) ? 14u : hardFloor;
+            if (tDc[d] >= 1100) {
                 hardHot[d] = true;
                 thermCapLvl[d] = hardFloor;
                 hotTicks[d] = 0u;
                 coolTicks[d] = 0u;
             } else if (hardHot[d]) {
-                if (tDc[d] < 1020) hardHot[d] = false;
+                if (tDc[d] < 1040) hardHot[d] = false;
                 else thermCapLvl[d] = hardFloor;
-            } else if (tDc[d] >= 1030) {
+            } else if (tDc[d] >= 1060) {
                 coolTicks[d] = 0u;
                 if (++hotTicks[d] >= 4u) { // 100 ms step down
                     hotTicks[d] = 0u;
                     if (thermCapLvl[d] > stepFloor) --thermCapLvl[d];
                 }
-            } else if (tDc[d] < 1000) {
+            } else if (tDc[d] < 1030) {
                 hotTicks[d] = 0u;
                 if (++coolTicks[d] >= 2u) { // 50 ms step up
                     coolTicks[d] = 0u;
@@ -566,7 +566,7 @@ static void dadaCpuThread(void *param, wait_result_t) {
 
         // Decoupled demand:
         //  - Multi-core (>2 cores busy): both clusters full OPP (3532 / 4320 MHz)
-        //  - 1-2 cores busy: P-core full 4320M, E-cluster 2745M (cool + fast on spill)
+        //  - 1-2 cores busy: P-core full 4320M, E-cluster 3321M (8E efficiency knee, prevents SC spill dips)
         //  - Touch boost: snappy UI 1996M / 3513M
         //  - Idle (after 200 ms hysteresis): 600M / 1017M
         uint32_t wantKhz0 = 600000u;
@@ -577,7 +577,7 @@ static void dadaCpuThread(void *param, wait_result_t) {
             wantKhz1 = 4400000u;
         } else if (busyCoresX10 >= 5u) {
             idleStreak = 0u;
-            wantKhz0 = 2745000u;
+            wantKhz0 = 2400000u;
             wantKhz1 = 4400000u;
         } else if (touchBoost) {
             idleStreak = 0u;
@@ -593,11 +593,11 @@ static void dadaCpuThread(void *param, wait_result_t) {
         }
 
         if (battCapState == 2u) {
-            if (wantKhz0 > 1996000u) wantKhz0 = 1996000u;
-            if (wantKhz1 > 2438000u) wantKhz1 = 2438000u;
+            if (wantKhz0 > 2361000u) wantKhz0 = 2361000u;
+            if (wantKhz1 > 2745000u) wantKhz1 = 2745000u;
         } else if (battCapState == 1u) {
-            if (wantKhz0 > 2745000u) wantKhz0 = 2745000u;
-            if (wantKhz1 > 3283000u) wantKhz1 = 3283000u;
+            if (wantKhz0 > 3072000u) wantKhz0 = 3072000u;
+            if (wantKhz1 > 3801000u) wantKhz1 = 3801000u;
         }
 
         IOLockLock(gScmiLock);
