@@ -1,6 +1,6 @@
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -168,6 +168,31 @@
+@@ -168,6 +168,32 @@
  TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
  
  #define         SCHED_POLL_YIELD_SHIFT          4               /* 1/16 */
@@ -11,7 +11,8 @@
 +	const uint64_t prime_mask = (UINT64_C(1) << 6) | (UINT64_C(1) << 7);
 +	const uint64_t med_mask = 0x3full;
 +	const bool is_bg = (thread != THREAD_NULL) &&
-+	    (thread->th_sched_bucket == TH_BUCKET_SHARE_BG ||
++	    (get_threadtask(thread) == kernel_task ||
++	     thread->th_sched_bucket == TH_BUCKET_SHARE_BG ||
 +	     thread->th_sched_bucket == TH_BUCKET_SHARE_UT);
 +	if (!is_bg && (map & prime_mask) != 0) {
 +		return lsb_first(map & prime_mask);
@@ -32,7 +33,7 @@
  int             sched_poll_yield_shift = SCHED_POLL_YIELD_SHIFT;
  
  uint64_t        max_poll_computation;
-@@ -5219,10 +5244,14 @@
+@@ -5219,10 +5245,14 @@
  		/*
  		 * Look at the preferred cores first.
  		 */
@@ -47,7 +48,7 @@
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			pset->cpu_preferred_last_chosen = cpuid;
-@@ -5234,10 +5263,14 @@
+@@ -5234,10 +5264,14 @@
  		 */
  		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
  			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
@@ -62,7 +63,7 @@
  			if (cpuid >= 0) {
  				processor = processor_array[cpuid];
  				pset->cpu_preferred_last_chosen = cpuid;
-@@ -5248,7 +5281,11 @@
+@@ -5248,7 +5282,11 @@
  		/*
  		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
  		 */
@@ -76,7 +77,7 @@
  			return processor;
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
-@@ -3336,6 +3336,28 @@
+@@ -3336,6 +3336,29 @@
  
  #endif /* !SCHED_TEST_HARNESS */
  
@@ -87,7 +88,8 @@
 +	if (processor == PROCESSOR_NULL || thread == THREAD_NULL || processor->first_timeslice) {
 +		return false;
 +	}
-+	const bool is_bg = (thread->th_sched_bucket == TH_BUCKET_SHARE_BG ||
++	const bool is_bg = (get_threadtask(thread) == kernel_task ||
++	    thread->th_sched_bucket == TH_BUCKET_SHARE_BG ||
 +	    thread->th_sched_bucket == TH_BUCKET_SHARE_UT);
 +	const uint64_t prime_mask = (UINT64_C(1) << 6) | (UINT64_C(1) << 7);
 +	const uint64_t med_mask = 0x3full;
@@ -105,7 +107,7 @@
  const struct sched_dispatch_table sched_clutch_dispatch = {
  	.sched_name                                     = "clutch",
  	.init                                           = sched_clutch_init,
-@@ -3356,8 +3378,13 @@
+@@ -3356,8 +3379,13 @@
  	.processor_runq_count                           = sched_clutch_runq_count,
  	.processor_bound_count                          = sched_clutch_processor_bound_count,
  	.multiple_psets_enabled                         = TRUE,
