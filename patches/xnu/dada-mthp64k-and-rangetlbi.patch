@@ -1,0 +1,1267 @@
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -28,6 +28,41 @@
+ 
+ extern uint64_t wake_abstime;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include <vm/dada_mthp.h>
++
++static int
++sysctl_dada_mthp64k SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int value, changed;
++	int error = sysctl_io_number(req, dada_mthp_mode(), sizeof(value), &value, &changed);
++	if (error || !changed) {
++		return error;
++	}
++	if (!dada_mthp_valid(value)) {
++		return EINVAL;
++	}
++	os_atomic_store(&dada_mthp64k, value, relaxed);
++	return 0;
++}
++
++SYSCTL_PROC(_vm, OID_AUTO, dada_mthp64k, CTLTYPE_INT | CTLFLAG_RW,
++    0, 0, sysctl_dada_mthp64k, "I", "Anonymous 64K fault-around (0 off, 1 batch, 3 batch+hint)");
++
++static int
++sysctl_dada_mthp64k_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[32 + 40 * MTHP_COUNT];
++	size_t used = dada_mthp_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, used + 1);
++}
++
++SYSCTL_PROC(_vm, OID_AUTO, dada_mthp64k_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_dada_mthp64k_stats, "A", "Cumulative 64 KiB fault-around events");
++#endif
++
+ #if DEVELOPMENT || DEBUG
+ /* Various tuneables to modulate selection of WFE in the idle path */
+ extern int wfe_rec_max;
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -107,6 +107,7 @@
+ 
+ #include <san/kasan.h>
+ #include <sys/cdefs.h>
++#include <vm/dada_mthp.h>
+ 
+ #if defined(HAS_APPLE_PAC)
+ #include <ptrauth.h>
+@@ -1220,7 +1221,7 @@
+ 	int options,
+ 	void *arg), PHYS_ATTRIBUTE_CLEAR_INDEX);
+ 
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ PMAP_SUPPORT_PROTOTYPES(
+ 	vm_map_address_t,
+ 	phys_attribute_clear_range, (pmap_t pmap,
+@@ -1518,7 +1519,7 @@
+ 	[PMAP_SIGN_USER_PTR] = pmap_sign_user_ptr_internal,
+ 	[PMAP_AUTH_USER_PTR] = pmap_auth_user_ptr_internal,
+ #endif /* HAS_APPLE_PAC */
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	[PHYS_ATTRIBUTE_CLEAR_RANGE_INDEX] = phys_attribute_clear_range_internal,
+ #endif /* __ARM_RANGE_TLBI__ */
+ #if __has_feature(ptrauth_calls) && (defined(XNU_TARGET_OS_OSX) || (DEVELOPMENT || DEBUG))
+@@ -4212,6 +4213,166 @@
+ 	pmap_tte_remove(pmap, va_start, va_end, need_strong_sync, ttep, level);
+ 
+ 	pmap_tt_deallocate(pmap, (tt_entry_t *) phystokv(tte_to_pa(tte)), level + 1);
++}
++
++static bool dada_ever_hinted;
++
++static void
++dada_lock_run(pmap_paddr_t pa)
++{
++	for (unsigned i = 0; i < 16; i++) {
++		pvh_lock(pa_index(pa + i * 4096));
++	}
++}
++
++static void
++dada_unlock_run(pmap_paddr_t pa)
++{
++	for (unsigned i = 16; i-- > 0;) {
++		pvh_unlock(pa_index(pa + i * 4096));
++	}
++}
++
++static pmap_paddr_t
++dada_break_run(pmap_t pmap, vm_map_address_t va, pt_entry_t *group, pt_entry_t *saved)
++{
++	pmap_assert_locked(pmap, PMAP_LOCK_EXCLUSIVE);
++	pmap_paddr_t pa = pte_to_pa(*group);
++	if ((pa & 65535) || ptep_get_pmap(group) != pmap || ptep_get_va(group) != va ||
++	    !pa_valid(pa) || !pa_valid(pa + 61440)) {
++		panic("invalid contiguous mapping");
++	}
++	dada_lock_run(pa);
++	for (unsigned i = 0; i < 16; i++) {
++		pt_entry_t pte = group[i];
++		if (!pte_is_valid(pte) || !(pte & ARM_PTE_HINT) || (pte & ARM_PTE_WIRED) ||
++		    pte_to_pa(pte) != pa + i * 4096 ||
++		    ((pte ^ group[0]) & ~ARM_PTE_PAGE_MASK)) {
++			panic("inconsistent contiguous mapping");
++		}
++		if (saved) {
++			saved[i] = pte & ~ARM_PTE_HINT;
++		}
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		os_atomic_store(group + i, ARM_PTE_EMPTY, relaxed);
++	}
++	FLUSH_PTE_STRONG();
++	PMAP_UPDATE_TLBS(pmap, va, va + 65536, false, true);
++	return pa;
++}
++
++static __attribute__((noinline)) void
++dada_split(pmap_t pmap, pt_entry_t *leaf)
++{
++	pmap_assert_locked(pmap, PMAP_LOCK_EXCLUSIVE);
++	vm_map_address_t va = ptep_get_va(leaf);
++	pt_entry_t *group = leaf - ((va >> 12) & 15);
++	va &= ~0xffffULL;
++	pt_entry_t saved[16];
++	pmap_paddr_t pa = dada_break_run(pmap, va, group, saved);
++	for (unsigned i = 0; i < 16; i++) {
++		os_atomic_store(group + i, saved[i], relaxed);
++	}
++	FLUSH_PTE_STRONG();
++	dada_unlock_run(pa);
++	dada_mthp_count(MTHP_split);
++}
++
++static inline bool
++dada_user_hint(pt_entry_t *p)
++{
++#ifdef PVH_FLAG_IOMMU
++	if (pvh_ptep_is_iommu(p)) {
++		return false;
++	}
++#endif
++	return (*p & ARM_PTE_HINT) && pte_is_valid(*p) && ptep_get_pmap(p) != kernel_pmap;
++}
++
++static pt_entry_t *
++dada_find_hint(pv_entry_t **head)
++{
++	if (pvh_test_type(head, PVH_TYPE_PTEP)) {
++		pt_entry_t *p = pvh_ptep(head);
++		return dada_user_hint(p) ? p : NULL;
++	}
++	if (pvh_test_type(head, PVH_TYPE_PVEP)) {
++		for (pv_entry_t *pv = pvh_pve_list(head); pv; pv = pve_next(pv)) {
++			for (int j = 0; j < PTE_PER_PVE; j++) {
++				pt_entry_t *p = pve_get_ptep(pv, j);
++				if (p && dada_user_hint(p)) {
++					return p;
++				}
++			}
++		}
++	}
++	return NULL;
++}
++
++static void
++dada_lock_for_update(unsigned pai)
++{
++	for (;;) {
++		pvh_lock(pai);
++		if (__probable(!os_atomic_load(&dada_ever_hinted, relaxed))) {
++			return;
++		}
++		pt_entry_t *leaf = dada_find_hint(pai_to_pvh(pai));
++		if (!leaf) {
++			return;
++		}
++		pmap_t owner = ptep_get_pmap(leaf);
++		bool locked = pmap_try_lock(owner, PMAP_LOCK_EXCLUSIVE);
++		pvh_unlock(pai);
++		if (locked) {
++			dada_split(owner, leaf);
++			pmap_unlock(owner, PMAP_LOCK_EXCLUSIVE);
++		} else {
++			dada_mthp_count(MTHP_retry);
++		}
++	}
++}
++
++static inline void
++pmap_remove_leaf_pv(pmap_t pmap, pt_entry_t *cpte, unsigned pai, bool flush_tlb_async,
++    int *num_internal, int *num_alt_internal, int *num_reusable, int *num_external)
++{
++	bool is_internal, is_altacct;
++	pmap_remove_pv(pmap, cpte, pai, flush_tlb_async, &is_internal, &is_altacct);
++	if (is_altacct) {
++		assert(is_internal);
++		(*num_internal)++;
++		(*num_alt_internal)++;
++		if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_PTEP)) {
++			ppattr_clear_altacct(pai);
++			ppattr_clear_internal(pai);
++		}
++	} else if (is_internal) {
++		if (ppattr_test_reusable(pai)) {
++			(*num_reusable)++;
++		} else {
++			(*num_internal)++;
++		}
++		if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_PTEP)) {
++			ppattr_clear_internal(pai);
++		}
++	} else {
++		(*num_external)++;
++	}
++}
++
++static __attribute__((noinline)) void
++dada_unmap_run(pmap_t pmap, vm_map_address_t va, pt_entry_t *group,
++    int *num_internal, int *num_alt_internal, int *num_reusable, int *num_external)
++{
++	pmap_paddr_t pa = dada_break_run(pmap, va, group, NULL);
++	for (unsigned i = 0; i < 16; i++) {
++		pmap_remove_leaf_pv(pmap, group + i, pa_index(pa + i * 4096), false,
++		    num_internal, num_alt_internal, num_reusable, num_external);
++	}
++	dada_unlock_run(pa);
++	dada_mthp_count(MTHP_unmap_fast);
+ }
+ 
+ /*
+@@ -4350,6 +4511,18 @@
+ 			break;
+ 		}
+ 
++		if (__improbable(pmap != kernel_pmap && (*cpte & ARM_PTE_HINT))) {
++			if (!(va & 65535) && epte - cpte >= 16 && pmap_page_size == 4096 && PAGE_RATIO == 1) {
++				dada_unmap_run(pmap, va, cpte,
++				    &num_internal, &num_alt_internal, &num_reusable, &num_external);
++				refcnt -= 16;
++				num_removed += 16;
++				cpte += 15;
++				va += 15 * 4096;
++				continue;
++			}
++			dada_split(pmap, cpte);
++		}
+ 		spte = *((volatile pt_entry_t*)cpte);
+ 
+ 		while (!managed) {
+@@ -4469,29 +4642,8 @@
+ 		 * find and remove the mapping from the chain for this
+ 		 * physical address.
+ 		 */
+-		bool is_internal, is_altacct;
+-		pmap_remove_pv(pmap, cpte, pai, true, &is_internal, &is_altacct);
+-
+-		if (is_altacct) {
+-			assert(is_internal);
+-			num_internal++;
+-			num_alt_internal++;
+-			if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_PTEP)) {
+-				ppattr_clear_altacct(pai);
+-				ppattr_clear_internal(pai);
+-			}
+-		} else if (is_internal) {
+-			if (ppattr_test_reusable(pai)) {
+-				num_reusable++;
+-			} else {
+-				num_internal++;
+-			}
+-			if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_PTEP)) {
+-				ppattr_clear_internal(pai);
+-			}
+-		} else {
+-			num_external++;
+-		}
++		pmap_remove_leaf_pv(pmap, cpte, pai, true,
++		    &num_internal, &num_alt_internal, &num_reusable, &num_external);
+ 		pvh_unlock(pai);
+ 		num_removed++;
+ 	}
+@@ -4883,7 +5035,8 @@
+ 		 * with the incoming pmap's nested region.  However, the ARMv8 ARM is not crystal clear
+ 		 * on whether such a global/inactive-nonglobal overlap is acceptable, so we may need
+ 		 * to consider additional invalidation here in the future. */
+-		if ((npages_prev >= ARM64_TLB_RANGE_MIN_PAGES) && (npages_prev <= ARM64_TLB_RANGE_MAX_PAGES)) {
++		if ((npages_prev >= ARM64_TLB_RANGE_MIN_PAGES) && (npages_prev <= ARM64_TLB_RANGE_MAX_PAGES) &&
++		    dada_has_range_tlbi()) {
+ 			flush_core_tlb_allrange_async(generate_rtlbi_param((ppnum_t)npages_prev, 0, last_nested_region_addr, page_shift_prev));
+ 		} else {
+ 			/*
+@@ -5005,6 +5158,8 @@
+ 		break;
+ 	}
+ 
++	pai = pa_index(phys);
++	dada_lock_for_update(pai);
+ 	pmap_cpu_data_t *pmap_cpu_data = NULL;
+ 	if (remove) {
+ #if !XNU_MONITOR
+@@ -5024,8 +5179,6 @@
+ 		os_atomic_thread_fence(release);
+ 	}
+ 
+-	pai = pa_index(phys);
+-	pvh_lock(pai);
+ 	pv_h = pai_to_pvh(pai);
+ 	pvh_flags = pvh_get_flags(pv_h);
+ 
+@@ -5686,6 +5839,9 @@
+ 			boolean_t  force_write = FALSE;
+ #endif
+ 
++			if (__improbable(pmap != kernel_pmap && (*pte_p & ARM_PTE_HINT))) {
++				dada_split(pmap, pte_p);
++			}
+ 			spte = *((volatile pt_entry_t*)pte_p);
+ 
+ 			if ((spte == ARM_PTE_EMPTY) || ARM_PTE_IS_COMPRESSED(spte, pte_p)) {
+@@ -6323,7 +6479,174 @@
+ }
+ 
+ MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
++
++static pt_entry_t *
++dada_lock_window(pmap_t pmap, vm_map_offset_t va, bool expand)
++{
++	const pt_attr_t *attr = pmap_get_pt_attr(pmap);
++	validate_pmap_mutable(pmap);
++#if XNU_MONITOR || HAS_MTE
++	dada_mthp_count(MTHP_bad_map);
++	return NULL;
++#endif
++	if (pmap == kernel_pmap || pt_attr_page_size(attr) != 4096 || PAGE_RATIO != 1 ||
++	    (va & 65535) || va < pmap->min || va >= pmap->max ||
++	    va < pt_attr_pagezero_size(attr) || pmap->max - va < 65536) {
++		dada_mthp_count(MTHP_bad_map);
++		return NULL;
++	}
++retry:
++	if (!pmap_lock_preempt(pmap, PMAP_LOCK_EXCLUSIVE)) {
++		dada_mthp_count(MTHP_pmap_busy);
++		return NULL;
++	}
++	if (pmap->type != PMAP_TYPE_USER || PMAP_FOOTPRINT_SUSPENDED(pmap)) {
++		dada_mthp_count(MTHP_bad_map);
++		goto out;
++	}
++	pt_entry_t *group = pmap_pte(pmap, va);
++	if (!group) {
++		pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
++		if (expand) {
++			if (pmap_expand(pmap, va, PMAP_OPTIONS_NOWAIT, pt_attr_leaf_level(attr)) == KERN_SUCCESS) {
++				dada_mthp_count(MTHP_expanded);
++				expand = false;
++				goto retry;
++			}
++			dada_mthp_count(MTHP_expand_fail);
++		}
++		dada_mthp_count(MTHP_no_table);
++		return NULL;
++	}
++	if (ptep_get_pmap(group) != pmap) {
++		dada_mthp_count(MTHP_bad_map);
++		goto out;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		if (os_atomic_load(group + i, relaxed) != ARM_PTE_EMPTY) {
++			dada_mthp_count(MTHP_occupied);
++			goto out;
++		}
++	}
++	return group;
++out:
++	pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
++	return NULL;
++}
+ 
++bool
++dada_preflight_run(pmap_t pmap, vm_map_offset_t va)
++{
++	if (!dada_lock_window(pmap, va, true)) {
++		return false;
++	}
++	pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
++	return true;
++}
++
++bool
++dada_enter_run(pmap_t pmap, vm_map_offset_t va, ppnum_t pn, vm_prot_t prot,
++    vm_prot_t access, bool hint)
++{
++	const pt_attr_t *attr = pmap_get_pt_attr(pmap);
++	pmap_paddr_t pa = ptoa(pn);
++	if ((prot != VM_PROT_READ && prot != VM_PROT_DEFAULT) || (access & ~prot)) {
++		dada_mthp_count(MTHP_bad_map);
++		return false;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		if ((pa & 65535) || !pa_valid(pa + i * 4096)) {
++			dada_mthp_count(MTHP_bad_pa);
++			return false;
++		}
++	}
++	pt_entry_t *group = dada_lock_window(pmap, va, false);
++	if (!group) {
++		return false;
++	}
++	bool ok = false;
++	pt_entry_t leaves[16];
++	uint16_t bits[16];
++	const pp_attr_t stale = PP_ATTR_REFFAULT | PP_ATTR_MODFAULT |
++	    PP_ATTR_REFERENCED | PP_ATTR_MODIFIED | PP_ATTR_REUSABLE;
++	unsigned dirty = 0;
++	dada_lock_run(pa);
++	for (unsigned i = 0; i < 16; i++) {
++		unsigned pai = pa_index(pa + i * 4096);
++		if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL) ||
++		    (pvh_get_flags(pai_to_pvh(pai)) & ~PVH_FLAG_LOCK)) {
++			dada_mthp_count(MTHP_pvh_busy);
++			goto unlock;
++		}
++		pp_attr_t flags = os_atomic_load(&pp_attr_table[pai], relaxed);
++		if (pmap_cache_attributes(pn + i) != VM_WIMG_DEFAULT ||
++		    (flags & ~(PP_ATTR_WIMG_MASK | stale))) {
++			dada_mthp_count(MTHP_bad_attr);
++			goto unlock;
++		}
++		if (flags & stale) {
++			dirty |= 1u << i;
++		}
++	}
++	if (dirty) {
++		for (unsigned i = 0; i < 16; i++) {
++			if (dirty & (1u << i)) {
++				ppattr_clear_bits(pa_index(pa + i * 4096), stale);
++			}
++		}
++		dada_mthp_count(MTHP_sanitized);
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		pmap_paddr_t phys = pa + i * 4096;
++		leaves[i] = pmap_construct_pte(pmap, va + i * 4096, phys, prot, access,
++		    false, attr, PMAP_OPTIONS_INTERNAL, &bits[i]) |
++		    pmap_get_pt_ops(pmap)->wimg_to_pte(VM_WIMG_DEFAULT, phys);
++		if (!pte_is_valid(leaves[i]) || pte_was_writeable(leaves[i]) ||
++		    (leaves[i] & (ARM_PTE_AF | ARM_PTE_NG | ARM_PTE_HINT | ARM_PTE_WIRED |
++		    ARM_PTE_SHMASK | ARM_PTE_ATTRINDXMASK)) !=
++		    (ARM_PTE_AF | ARM_PTE_NG | ARM_PTE_SH(SH_OUTER_MEMORY)) ||
++		    ((leaves[i] ^ leaves[0]) & ~ARM_PTE_PAGE_MASK) ||
++		    pte_to_pa(leaves[i]) != phys) {
++			dada_mthp_count(MTHP_bad_pte);
++			goto unlock;
++		}
++	}
++	OSAddAtomic16(16, (volatile int16_t *)&ptep_get_info(group)->refcnt);
++	for (unsigned i = 0; i < 16; i++) {
++		pmap_paddr_t phys = pa + i * 4096;
++		unsigned pai = pa_index(phys);
++		pv_entry_t *pv = PV_ENTRY_NULL;
++		int idx = 0;
++		if (pmap_enter_pv(pmap, group + i, pai, PMAP_OPTIONS_INTERNAL,
++		    PMAP_LOCK_EXCLUSIVE, &pv, &idx) != PV_ALLOC_SUCCESS) {
++			panic("first mapping required PV allocation");
++		}
++		ppattr_pve_set_internal(pai, pv, idx);
++		ppattr_pa_set_bits(phys, bits[i]);
++	}
++	if (hint) {
++		os_atomic_store(&dada_ever_hinted, true, relaxed);
++	}
++	FLUSH_PTE_STRONG();
++	for (unsigned i = 0; i < 16; i++) {
++		os_atomic_store(group + i, leaves[i] | (hint ? ARM_PTE_HINT : 0), relaxed);
++	}
++	FLUSH_PTE_STRONG();
++	ok = true;
++unlock:
++	dada_unlock_run(pa);
++	if (ok) {
++		pmap_ledger_credit(pmap, task_ledgers.phys_mem, 65536);
++		pmap_ledger_credit(pmap, task_ledgers.internal, 65536);
++		pmap_ledger_credit(pmap, task_ledgers.phys_footprint, 65536);
++		if (hint) {
++			dada_mthp_count(MTHP_hinted);
++		}
++	}
++	pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
++	return ok;
++}
++
+ MARK_AS_PMAP_TEXT kern_return_t
+ pmap_enter_options_internal(
+ 	pmap_t pmap,
+@@ -6489,7 +6812,8 @@
+ 			}
+ 		}
+ 
+-		if (had_valid_mapping && (pte_to_pa(spte) != pa)) {
++		if (had_valid_mapping && ((pte_to_pa(spte) != pa) ||
++		    (pmap != kernel_pmap && (spte & ARM_PTE_HINT)))) {
+ 			/*
+ 			 * There is already a mapping here & it's for a different physical page.
+ 			 * First remove that mapping.
+@@ -6511,6 +6835,11 @@
+ 					spte = os_atomic_load(pte_p, relaxed);
+ 					continue;
+ 				}
++			}
++			if (pte_to_pa(spte) == pa) {
++				dada_split(pmap, pte_p);
++				spte = os_atomic_load(pte_p, relaxed);
++				continue;
+ 			}
+ 			pmap_remove_range(pmap, v, pte_p, pte_p + PAGE_RATIO);
+ 			spte = ARM_PTE_EMPTY;
+@@ -6916,6 +7245,9 @@
+ 	 * Use volatile loads to prevent the compiler from collapsing references to 'pa' back to loads of pte_p
+ 	 * until we've grabbed the final PVH lock; PTE contents may change during this time.
+ 	 */
++	if (__improbable(pmap != kernel_pmap && (*pte_p & ARM_PTE_HINT))) {
++		dada_split(pmap, pte_p);
++	}
+ 	pa = pte_to_pa(*((volatile pt_entry_t*)pte_p));
+ 
+ 	while (pa_valid(pa)) {
+@@ -7532,7 +7864,7 @@
+ 	phys_attribute_clear_with_flush_range(pn, bits, options, arg, NULL);
+ }
+ 
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ MARK_AS_PMAP_TEXT static vm_map_address_t
+ phys_attribute_clear_twig_internal(
+ 	pmap_t pmap,
+@@ -7866,7 +8198,7 @@
+ 	unsigned int mask __unused,
+ 	unsigned int options __unused)
+ {
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	unsigned int    bits;
+ 	bits = pmap_clear_refmod_mask_to_modified_bits(mask);
+ 	phys_attribute_clear_range(pmap, start, end, bits, options);
+@@ -8174,7 +8506,7 @@
+ 	mod_fault = false;
+ 	pai = pa_index(phys);
+ 	if (__probable(mustsynch)) {
+-		pvh_lock(pai);
++		dada_lock_for_update(pai);
+ 	}
+ 	pv_h = pai_to_pvh(pai);
+ 
+@@ -8579,6 +8911,9 @@
+ 		assert(va >= pmap->min && va < pmap->max);
+ 
+ 		spte = *pte_p;
++		if (__improbable(spte & ARM_PTE_HINT)) {
++			goto cff_skip_pve_pass1;
++		}
+ 		tmplate = spte;
+ 
+ 		if ((fault_type & VM_PROT_WRITE) && (pte_was_writeable(spte))) {
+@@ -10692,7 +11027,12 @@
+ 
+ 	asid = pmap->hw_asid;
+ 
++#if __ARM_RANGE_TLBI__
++	bool use_range = npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD && dada_has_range_tlbi();
++	if (npages > ARM64_FULL_TLB_FLUSH_THRESHOLD || (!use_range && npages > 256)) {
++#else
+ 	if (npages > ARM64_FULL_TLB_FLUSH_THRESHOLD) {
++#endif
+ 		boolean_t       flush_all = FALSE;
+ 
+ 		if ((asid == 0) || (pmap->type == PMAP_TYPE_NESTED)) {
+@@ -10706,7 +11046,7 @@
+ 		return;
+ 	}
+ #if __ARM_RANGE_TLBI__
+-	if (npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
++	if (use_range) {
+ 		/**
+ 		 * Note that casting npages to 32 bits here is always safe thanks to
+ 		 * the ARM64_FULL_TLB_FLUSH_THRESHOLD check above.
+@@ -10801,7 +11141,7 @@
+ 		panic("%s called on non-managed page 0x%08x", __func__, pn);
+ 	}
+ 
+-	pvh_lock(pai);
++	dada_lock_for_update(pai);
+ 
+ #if XNU_MONITOR
+ 	if (__improbable(ppattr_pa_test_monitor(paddr))) {
+@@ -11055,7 +11395,7 @@
+ 			const unsigned int pai = pa_index(paddr);
+ 
+ 			/* Lock the page. */
+-			pvh_lock(pai);
++			dada_lock_for_update(pai);
+ 
+ #if XNU_MONITOR
+ 			if (ppattr_pa_test_monitor(paddr)) {
+@@ -11285,7 +11625,7 @@
+ 
+ 	pai = pa_index(paddr);
+ 
+-	pvh_lock(pai);
++	dada_lock_for_update(pai);
+ 
+ #if XNU_MONITOR
+ 	if (external && ppattr_pa_test_monitor(paddr)) {
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -3092,6 +3092,10 @@
+  * |  rndr  |  tlb  |  ts  |  fhm  |  dp  |  sm4  |  sm3  | sha3 |  rdm  |  res0  | atomic | crc32 | sha2 | sha1 | aes | res0 |
+  * +--------+-------+------+-------+------+-------+-------+------+-------+--------+--------+-------+------+------+-----+------+
+  */
++
++#define ID_AA64ISAR0_EL1_TLB_OFFSET   56
++#define ID_AA64ISAR0_EL1_TLB_MASK     (0xfull << ID_AA64ISAR0_EL1_TLB_OFFSET)
++#define ID_AA64ISAR0_EL1_TLB_RANGE    (2ull << ID_AA64ISAR0_EL1_TLB_OFFSET)
+ 
+ #define ID_AA64ISAR0_EL1_TS_OFFSET    52
+ #define ID_AA64ISAR0_EL1_TS_MASK      (0xfull << ID_AA64ISAR0_EL1_TS_OFFSET)
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -359,6 +359,23 @@
+ 	#error __ARM_RANGE_TLBI__ + __ARM_KERNEL_PROTECT__ is not currently supported
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#define RTLBI_ASM ".arch_extension tlb-rmi\n"
++#else
++#define RTLBI_ASM ""
++#endif
++
++static inline bool
++dada_has_range_tlbi(void)
++{
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	return (__builtin_arm_rsr64("ID_AA64ISAR0_EL1") & ID_AA64ISAR0_EL1_TLB_MASK) >=
++	       ID_AA64ISAR0_EL1_TLB_RANGE;
++#else
++	return true;
++#endif
++}
++
+ #define ARM64_TLB_RANGE_MIN_PAGES 2
+ #define ARM64_TLB_RANGE_MAX_PAGES (1ULL << 21)
+ #define rtlbi_addr(x, shift) (((x) >> (shift)) & RTLBI_ADDR_MASK)
+@@ -393,20 +410,20 @@
+ 	if (last_level_only) {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvale1isnxs, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvale1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvale1is, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvale1is, %0" : : "r"(val));
+ 		}
+ 	} else {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvae1isnxs, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvae1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvae1is, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvae1is, %0" : : "r"(val));
+ 		}
+ 	}
+ }
+@@ -427,20 +444,20 @@
+ 	if (last_level_only) {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvaale1isnxs, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvaale1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvaale1is, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvaale1is, %0" : : "r"(val));
+ 		}
+ 	} else {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvaae1isnxs, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvaae1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvaae1is, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvaae1is, %0" : : "r"(val));
+ 		}
+ 	}
+ }
+@@ -459,9 +476,9 @@
+ flush_core_tlb_allrange_async(uint64_t val)
+ {
+ #if HAS_FEAT_XS
+-	asm volatile ("tlbi rvaae1nxs, %0" : : "r"(val));
++	asm volatile (RTLBI_ASM "tlbi rvaae1nxs, %0" : : "r"(val));
+ #else
+-	asm volatile ("tlbi rvaae1, %0" : : "r"(val));
++	asm volatile (RTLBI_ASM "tlbi rvaae1, %0" : : "r"(val));
+ #endif /* HAS_FEAT_XS */
+ }
+ 
+--- a/osfmk/vm/Makefile
++++ b/osfmk/vm/Makefile
+@@ -34,6 +34,7 @@
+ 	pmap_cs.h
+ 
+ XNU_ONLY_EXPORTS = \
++	dada_mthp.h \
+ 	memory_object_xnu.h \
+ 	vm_compressor_algorithms_xnu.h \
+ 	vm_compressor_backing_store_xnu.h \
+--- /dev/null
++++ b/osfmk/vm/dada_mthp.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++#ifndef _VM_DADA_MTHP_H_
++#define _VM_DADA_MTHP_H_
++
++#define DADA_MTHP_EVENTS(X) \
++	X(attempt) X(reject) X(resident) X(pressure) X(busy) X(miss) \
++	X(rollback) X(batch) X(hinted) X(split) X(retry) X(recycled) X(no_table) X(occupied) \
++	X(prep_fail) X(pmap_busy) X(pvh_busy) X(bad_map) X(bad_pa) X(bad_attr) X(bad_pte) \
++	X(expanded) X(expand_fail) X(sanitized) X(unmap_fast)
++#define MTHP_ENUM(name) MTHP_##name,
++enum dada_mthp_event {
++	DADA_MTHP_EVENTS(MTHP_ENUM)
++	MTHP_COUNT
++};
++#undef MTHP_ENUM
++
++extern int dada_mthp64k;
++extern void dada_mthp_count(enum dada_mthp_event);
++extern size_t dada_mthp_format(char *, size_t);
++
++static inline bool
++dada_mthp_valid(int mode)
++{
++	return mode == 0 || mode == 1 || mode == 3;
++}
++
++static inline int
++dada_mthp_mode(void)
++{
++	int mode = os_atomic_load(&dada_mthp64k, relaxed);
++	return dada_mthp_valid(mode) ? mode : 0;
++}
++
++#endif
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -128,6 +128,8 @@
+ #include <san/kasan.h>
+ #include <libkern/coreanalytics/coreanalytics.h>
+ 
++#include <vm/dada_mthp.h>
++
+ #define VM_FAULT_CLASSIFY       0
+ 
+ #define TRACEFAULTPAGE 0 /* (TEST/DEBUG) */
+@@ -4803,8 +4805,108 @@
+ 	}
+ 
+ 	return KERN_SUCCESS;
++}
++
++extern void dada_free_rollback_run(vm_page_t *);
++extern bool dada_preflight_run(pmap_t, vm_map_offset_t);
++extern bool dada_grab_run(vm_page_t *);
++extern bool dada_enter_run(pmap_t, vm_map_offset_t, ppnum_t, vm_prot_t, vm_prot_t, bool);
++
++static bool
++dada_private_window(vm_map_entry_t e, vm_object_t o, vm_map_offset_t va,
++    vm_object_offset_t offset, vm_prot_t prot, vm_prot_t access)
++{
++	vm_map_offset_t base = va & ~0xffffULL;
++	vm_map_offset_t delta = va - base;
++	if ((va & 4095) || base < e->vme_start || base >= e->vme_end ||
++	    e->vme_end - base < 65536 || offset < delta || (offset & 4095) ||
++	    offset - delta > o->vo_size || o->vo_size - (offset - delta) < 65536 ||
++	    offset < VME_OFFSET(e) || offset - VME_OFFSET(e) != va - e->vme_start) {
++		return false;
++	}
++	if (e->is_sub_map || e->is_shared || e->needs_copy || e->wired_count ||
++	    e->user_wired_count || e->iokit_acct || !e->use_pmap || e->no_cache ||
++	    e->used_for_jit || e->csm_associated || e->used_for_tpro || e->superpage_size ||
++	    e->vme_permanent || e->zero_wired_pages || e->vme_resilient_codesign ||
++	    e->vme_resilient_media || e->vme_xnu_user_debug || e->translated_allow_execute ||
++	    e->vme_kernel_object || e->vme_no_copy_on_read ||
++	    prot != e->protection || (prot != VM_PROT_READ && prot != VM_PROT_DEFAULT) ||
++	    !access || (access & ~prot)) {
++		return false;
++	}
++	return o->internal && o->alive && !o->terminating && !o->private && !o->pageout &&
++	       !o->pager && !o->pager_created && !o->shadow && !o->shadowed && !o->vo_copy &&
++	       !o->shadow_severed && !o->true_share && !o->named && !o->paging_in_progress &&
++	       !o->activity_in_progress && !o->phys_contiguous && !o->code_signed &&
++	       !o->all_reusable && !o->for_realtime && !o->nophyscache &&
++	       o->purgable == VM_PURGABLE_DENY &&
++	       (o->wimg_bits == VM_WIMG_USE_DEFAULT || o->wimg_bits == VM_WIMG_DEFAULT) &&
++	       os_ref_get_count_raw(&o->ref_count) == 1;
+ }
+ 
++static __attribute__((noinline)) vm_page_t
++dada_fault_run(int mode, vm_map_entry_t entry, vm_object_t object, pmap_t pmap,
++    vm_map_offset_t va, vm_object_offset_t offset, vm_prot_t prot,
++    vm_prot_t access, vm_object_fault_info_t info)
++{
++	vm_page_t pages[16];
++	vm_map_offset_t base = va & ~0xffffULL;
++	unsigned slot = (unsigned)((va - base) >> 12);
++	vm_object_lock_assert_exclusive(object);
++	dada_mthp_count(MTHP_attempt);
++	if (!dada_private_window(entry, object, va, offset, prot, access) ||
++	    info->pmap_options || info->cs_bypass || info->fi_change_wiring ||
++	    info->no_cache || info->fi_xnu_user_debug || info->resilient_media) {
++		dada_mthp_count(MTHP_reject);
++		return VM_PAGE_NULL;
++	}
++	vm_object_offset_t start = offset - (va - base);
++	for (unsigned i = 0; i < 16; i++) {
++		if (vm_page_lookup(object, start + i * 4096)) {
++			dada_mthp_count(MTHP_resident);
++			return VM_PAGE_NULL;
++		}
++	}
++	if (!dada_preflight_run(pmap, base) || !dada_grab_run(pages)) {
++		return VM_PAGE_NULL;
++	}
++	vm_prot_t grant = (access & VM_PROT_WRITE) ? prot : VM_PROT_READ;
++	int type = DBG_ZERO_FILL_FAULT;
++	for (unsigned i = 0; i < 16; i++) {
++		vm_page_t m = pages[i];
++		vm_page_insert(m, object, start + i * 4096);
++		vm_fault_cs_clear(m);
++		m->vmp_pmapped = TRUE;
++		bool sync = false, sleep = false;
++		vm_prot_t checked = grant;
++		if (vm_fault_enter_prepare(m, pmap, base + i * 4096, &checked,
++		    access, 4096, 0, access, info, &type, &sync, &sleep) != KERN_SUCCESS ||
++		    checked != grant || sync || sleep || type != DBG_ZERO_FILL_FAULT) {
++			dada_mthp_count(MTHP_prep_fail);
++			goto rollback;
++		}
++	}
++	if (!dada_enter_run(pmap, base, VM_PAGE_GET_PHYS_PAGE(pages[0]), grant, access, mode == 3)) {
++		goto rollback;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		if (i != slot) {
++			vm_fault_enqueue_throttled(object, pages[i]);
++			vm_fault_enqueue_page(object, pages[i], false, false, VM_KERN_MEMORY_NONE,
++			    false, &type, KERN_SUCCESS);
++			vm_page_wakeup_done(object, pages[i]);
++		}
++	}
++	current_thread()->t_page_creation_count += 15;
++	dada_mthp_count(MTHP_batch);
++	return pages[slot];
++
++rollback:
++	dada_free_rollback_run(pages);
++	dada_mthp_count(MTHP_rollback);
++	return VM_PAGE_NULL;
++}
++
+ kern_return_t
+ vm_fault_internal(
+ 	vm_map_t           map,
+@@ -6241,6 +6343,21 @@
+ 				 * hopefully we hit a fast path most of the
+ 				 * time.
+ 				 */
++				int batch_mode = dada_mthp_mode();
++				if (batch_mode && PAGE_SIZE == 4096 && !resilient_media_retry &&
++				    !caller_pmap && !physpage_p && !wired && !rtfault && !need_collapse &&
++				    !top_object && !map->no_zero_fill && map == original_map && real_map == map &&
++				    !vml_ctx_for_vaddr && pmap != kernel_pmap && fault_page_size == 4096 &&
++				    !fault_phys_offset && !grab_options && fault_type == caller_prot) {
++					m = dada_fault_run(batch_mode, entry, object, pmap, vaddr,
++					    offset, prot, caller_prot, fault_info);
++					if (m) {
++						m_object = object;
++						type_of_fault = DBG_ZERO_FILL_FAULT;
++						kr = KERN_SUCCESS;
++						goto zero_fill_cleanup;
++					}
++				}
+ 				m = vm_page_grab_options(grab_options |
+ 				    (map->no_zero_fill
+ 				    ? VM_PAGE_GRAB_OPTIONS_NONE
+--- a/osfmk/vm/vm_page_internal.h
++++ b/osfmk/vm/vm_page_internal.h
+@@ -836,6 +836,7 @@
+ 	VMP_RELEASE_SKIP_FREE_CHECK     = 0x02,
+ 	VMP_RELEASE_HIBERNATE           = 0x04,
+ 	VMP_RELEASE_STARTUP             = 0x08,
++	VMP_RELEASE_NO_RUN_HINT         = 0x10,
+ });
+ 
+ extern void vm_page_release(
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -142,6 +142,39 @@
+ #include <arm/cpu_internal.h>
+ #endif /* defined(__arm64__) */
+ 
++#include <vm/dada_mthp.h>
++
++TUNABLE_WRITEABLE(int, dada_mthp64k, "dada-vm-mthp64k", 3);
++
++static struct {
++	uint64_t events[MTHP_COUNT];
++} __attribute__((aligned(128))) mthp_rows[MAX_CPUS];
++
++void
++dada_mthp_count(enum dada_mthp_event event)
++{
++	disable_preemption();
++	os_atomic_inc(&mthp_rows[cpu_number()].events[event], relaxed);
++	enable_preemption();
++}
++
++size_t
++dada_mthp_format(char *buf, size_t size)
++{
++#define MTHP_LABEL(name) #name,
++	static const char * const labels[] = { DADA_MTHP_EVENTS(MTHP_LABEL) };
++#undef MTHP_LABEL
++	size_t n = scnprintf(buf, size, "mode=%d", dada_mthp_mode());
++	for (unsigned e = 0; e < MTHP_COUNT; e++) {
++		uint64_t total = 0;
++		for (unsigned cpu = 0; cpu < MAX_CPUS; cpu++) {
++			total += os_atomic_load(&mthp_rows[cpu].events[e], relaxed);
++		}
++		n += scnprintf(buf + n, size - n, " %s=%llu", labels[e], total);
++	}
++	return n;
++}
++
+ /*
+  * During single threaded early boot we don't initialize all pages.
+  * This avoids some delay during boot. They'll be initialized and
+@@ -955,10 +988,82 @@
+ 
+ #endif /* CONFIG_SPTM */
+ 
+-__attribute__((always_inline))
+-void
+-vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
++#define DADA_RUN_CACHE 32768
++static ppnum_t *dada_runs;
++static unsigned dada_run_head, dada_run_tail, dada_run_count;
++static uint8_t *dada_blk_free;
++static uint64_t *dada_full;
++static unsigned dada_words, dada_cursor;
++
++static inline unsigned
++dada_block(ppnum_t pn)
+ {
++	return (pn >> 4) - (vm_pages_first_pnum >> 4);
++}
++
++static inline bool
++dada_linear_page(vm_page_t mem, ppnum_t pn)
++{
++	return pn >= vm_pages_first_pnum && pn - vm_pages_first_pnum < vm_pages_count &&
++	       mem == vm_page_get(pn - vm_pages_first_pnum);
++}
++
++static inline void
++dada_return_page(vm_page_t mem, ppnum_t pn, vmp_release_options_t opts)
++{
++	if (!dada_linear_page(mem, pn)) {
++		return;
++	}
++	unsigned block = dada_block(pn);
++	uint8_t *occ = &dada_blk_free[block];
++	if (__improbable(*occ >= 16)) {
++		panic("duplicate global free in block %u", block);
++	}
++	if (++*occ != 16) {
++		return;
++	}
++	dada_full[block >> 6] |= 1ULL << (block & 63);
++	if (opts & VMP_RELEASE_NO_RUN_HINT) {
++		return;
++	}
++	if (dada_run_count == DADA_RUN_CACHE) {
++		dada_run_head = (dada_run_head + 1) % DADA_RUN_CACHE;
++	} else {
++		dada_run_count++;
++	}
++	dada_runs[dada_run_tail] = pn & ~15u;
++	dada_run_tail = (dada_run_tail + 1) % DADA_RUN_CACHE;
++}
++
++static inline void
++dada_take_page(vm_page_t mem, ppnum_t pn)
++{
++	if (!dada_linear_page(mem, pn)) {
++		return;
++	}
++	unsigned block = dada_block(pn);
++	uint8_t *occ = &dada_blk_free[block];
++	if (__improbable(!*occ)) {
++		panic("global free underflow in block %u", block);
++	}
++	if ((*occ)-- == 16) {
++		dada_full[block >> 6] &= ~(1ULL << (block & 63));
++	}
++}
++
++static ppnum_t
++dada_pop_run(void)
++{
++	ppnum_t base = dada_runs[dada_run_head];
++	dada_run_head = (dada_run_head + 1) % DADA_RUN_CACHE;
++	dada_run_count--;
++	return base;
++}
++
++static inline void
++vm_page_free_queue_enter_options(vm_memory_class_t class, vm_page_t mem,
++    ppnum_t pnum, vmp_release_options_t opts)
++{
+ 	bool            enter_first;
+ 	unsigned int    color;
+ 	vm_page_queue_t queue;
+@@ -1058,6 +1163,7 @@
+ 	case VM_MEMORY_CLASS_REGULAR:
+ 		VM_COUNTER_INC(&vm_page_queue_free.vmpfq_count);
+ 		VM_COUNTER_INC(&vm_page_free_count);
++		dada_return_page(mem, pnum, opts);
+ 		break;
+ #if HAS_MTE
+ 	case VM_MEMORY_CLASS_DEAD_TAG_STORAGE:
+@@ -1084,6 +1190,12 @@
+ 	default:
+ 		__builtin_unreachable();
+ 	}
++}
++
++void
++vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
++{
++	vm_page_free_queue_enter_options(class, mem, pnum, VMP_RELEASE_NONE);
+ }
+ 
+ /*!
+@@ -1495,7 +1607,7 @@
+ 		}
+ #endif /* CONFIG_SECLUDED_MEMORY */
+ 
+-		vm_page_free_queue_enter(class, mem, pnum);
++		vm_page_free_queue_enter_options(class, mem, pnum, opts);
+ 
+ 		switch (class) {
+ 		case VM_MEMORY_CLASS_REGULAR:
+@@ -1594,6 +1706,9 @@
+ 	}
+ #endif /* HAS_MTE */
+ 
++	if (class == VM_MEMORY_CLASS_REGULAR) {
++		dada_take_page(mem, pnum);
++	}
+ 	color = VM_PAGE_GET_COLOR_PNUM(pnum);
+ 	queue = vm_page_free_queue_for_class(class, color);
+ #if CONFIG_SPTM
+@@ -1728,6 +1843,9 @@
+ 
+ 			for (;;) {
+ 				vm_pages_free_mask_clear(index, bit);
++				if (class == VM_MEMORY_CLASS_REGULAR) {
++					dada_take_page(mem, first_pnum + bit);
++				}
+ 				mem->vmp_q_state = q_state;
+ 				vm_page_list_push(&list, mem);
+ 
+@@ -1755,6 +1873,9 @@
+ 		} else
+ #endif /* CONFIG_SPTM */
+ 		{
++			if (class == VM_MEMORY_CLASS_REGULAR) {
++				dada_take_page(mem, VM_PAGE_GET_PHYS_PAGE(mem));
++			}
+ 			/* Set the page to the client's desired queue state. */
+ 			mem->vmp_q_state = q_state;
+ 			vm_page_list_push(&list, mem);
+@@ -2646,6 +2767,13 @@
+ 	}
+ 
+ #if XNU_VM_HAS_LINEAR_PAGES_ARRAY
++	uint32_t blocks = (pmap_free_pages_span() >> 4) + 2;
++	dada_words = (blocks + 63) >> 6;
++	dada_runs = pmap_steal_memory(DADA_RUN_CACHE * sizeof(ppnum_t), sizeof(ppnum_t));
++	dada_blk_free = pmap_steal_memory(blocks, sizeof(uint8_t));
++	dada_full = pmap_steal_memory(dada_words * sizeof(uint64_t), sizeof(uint64_t));
++	bzero(dada_blk_free, blocks);
++	bzero(dada_full, dada_words * sizeof(uint64_t));
+ 	mem_sz  = ptoa(pmap_free_pages_span());
+ #if HAS_MTE
+ 	if (!mte_enabled())
+@@ -5443,6 +5571,97 @@
+ #endif
+ }
+ 
++static bool
++dada_claim_run(ppnum_t base, vm_page_t *pages)
++{
++	if ((base & 15) || base < vm_pages_first_pnum ||
++	    vm_pages_count < 16 || base - vm_pages_first_pnum > vm_pages_count - 16) {
++		return false;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		vm_page_t m = vm_page_get(base - vm_pages_first_pnum + i);
++		if (m->vmp_q_state != VM_PAGE_ON_FREE_Q || !m->vmp_canonical ||
++		    !m->vmp_busy || m->vmp_lopage || m->vmp_error ||
++		    VM_PAGE_GET_PHYS_PAGE(m) != base + i ||
++		    pmap_cache_attributes(base + i) != VM_WIMG_DEFAULT ||
++		    vm_page_get_memory_class(m, base + i) != VM_MEMORY_CLASS_REGULAR) {
++			return false;
++		}
++		pages[i] = m;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		vm_page_free_queue_remove(VM_MEMORY_CLASS_REGULAR, pages[i],
++		    base + i, VM_PAGE_NOT_ON_Q);
++	}
++	return true;
++}
++
++bool
++dada_grab_run(vm_page_t *pages)
++{
++	if (!lck_mtx_try_lock_spin(&vm_page_queue_free_lock)) {
++		dada_mthp_count(MTHP_busy);
++		return false;
++	}
++	unsigned floor = MAX(vm_page_free_min, vm_page_free_reserved);
++	if (vm_page_free_count <= floor || vm_page_free_count - floor < 16 ||
++	    (vm_page_free_queue_has_any_waiters() && vm_page_free_count < vm_page_free_target)) {
++		vm_free_page_unlock();
++		dada_mthp_count(MTHP_pressure);
++		return false;
++	}
++	bool got = false;
++	unsigned tries = 0;
++	for (unsigned n = 0; n < 64 && tries < 4 && dada_run_count && !got; n++) {
++		ppnum_t base = dada_pop_run();
++		if (dada_blk_free[dada_block(base)] == 16) {
++			tries++;
++			got = dada_claim_run(base, pages);
++		}
++	}
++	bool recycled = got;
++	unsigned origin = dada_cursor;
++	bool wrapped = false;
++	for (unsigned n = 0; n < 64 && tries < 8 && !got; n++) {
++		unsigned word = dada_cursor >> 6;
++		uint64_t full = dada_full[word] & (~0ULL << (dada_cursor & 63));
++		if (full) {
++			unsigned block = (word << 6) + __builtin_ctzll(full);
++			ppnum_t base = ((vm_pages_first_pnum >> 4) + block) << 4;
++			tries++;
++			got = dada_claim_run(base, pages);
++			dada_cursor = block + 1;
++		} else {
++			dada_cursor = (word + 1) << 6;
++		}
++		if (dada_cursor == dada_words << 6) {
++			dada_cursor = 0;
++			wrapped = true;
++		}
++		if (wrapped && dada_cursor >= origin) {
++			break;
++		}
++	}
++	vm_free_page_unlock();
++	if (!got) {
++		dada_mthp_count(MTHP_miss);
++		return false;
++	}
++	VM_CHECK_MEMORYSTATUS;
++	if (recycled) {
++		dada_mthp_count(MTHP_recycled);
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		vm_page_grab_finalize(VM_PAGE_GRAB_OPTIONS_NONE, pages[i]);
++	}
++	bzero_phys(ptoa(VM_PAGE_GET_PHYS_PAGE(pages[0])), 65536);
++	for (unsigned i = 0; i < 16; i++) {
++		counter_inc(&vm_statistics_zero_fill_count);
++		DTRACE_VM2(zfod, int, 1, (uint64_t *), NULL);
++	}
++	return true;
++}
++
+ /*!
+  * @function vm_page_free_queue_steal()
+  *
+@@ -6004,8 +6223,8 @@
+ }
+ 
+ 
+-void
+-vm_page_free_unlocked(vm_page_t mem)
++static void
++vm_page_free_unlocked_options(vm_page_t mem, vmp_release_options_t opts)
+ {
+ 	vm_page_lockspin_queues();
+ 	vm_page_free_prepare_queues(mem);
+@@ -6015,9 +6234,23 @@
+ 
+ 	if (vm_page_is_canonical(mem)) {
+ 		/* page queues are not locked */
+-		vm_page_release(mem, VMP_RELEASE_SKIP_FREE_CHECK);
++		vm_page_release(mem, VMP_RELEASE_SKIP_FREE_CHECK | opts);
+ 	} else {
+ 		vm_page_release_fictitious(mem);
++	}
++}
++
++void
++vm_page_free_unlocked(vm_page_t mem)
++{
++	vm_page_free_unlocked_options(mem, VMP_RELEASE_NONE);
++}
++
++void
++dada_free_rollback_run(vm_page_t *pages)
++{
++	for (unsigned i = 0; i < 16; i++) {
++		vm_page_free_unlocked_options(pages[i], VMP_RELEASE_NO_RUN_HINT);
+ 	}
+ }
+ 
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -17,6 +17,7 @@
+ 
+ #define BCM2837
+ #define ARM_ARCH_TIMER
++#define __ARM_RANGE_TLBI__ 1
+ 
+ #define __ARM_ARCH__              8
+ #define __ARM_VMSA__              8

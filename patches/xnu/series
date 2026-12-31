@@ -19,3 +19,4 @@ dada-cpufamily-and-advsimd-aliases.patch
 dada-prime-first-idle-picker.patch
 dada-development-hotpath-strip.patch
 dada-arm-pfz.patch
+dada-mthp64k-and-rangetlbi.patch
