@@ -44,6 +44,7 @@ extern "C" void sheng_cpufreq_probe(void);
 extern "C" void hakios_dada_camera_init(void);
 extern "C" void dada_camera_dump_log(uint32_t sec);
 extern "C" void dada_camera_h16_probe(void);
+extern "C" void dada_video_probe(void);
 extern "C" void sheng_thermal_level_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" void sheng_board_clock_probe(void) __attribute__((weak_import));
@@ -1369,6 +1370,7 @@ void native_legacy_display_late_probe(void) {
                         dada_wifi_probe();
                         hakios_dada_camera_init();
                         dada_camera_h16_probe();
+                        dada_video_probe();
                         dada_baseband_probe();
                         return;
                     }
