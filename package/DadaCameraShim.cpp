@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Xiaomi 15 (dada, SM8750) RPMh VRM/ARC + logging shim for DadaCamera.c (OVX9100 + OV32B40).
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 #include "QcomRpmh.h"
+
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 
 namespace {
 
@@ -197,4 +201,49 @@ extern "C" bool hakios_rpmh_level(const char *name, uint32_t level) {
     const bool ok = rpmhWriteOneLocked(res.address, idx);
     IOLockUnlock(gCamRpmhLock);
     return ok;
+}
+
+extern "C" bool dada_cam_alloc_dma(size_t bytes, vm_offset_t *out_va, uint64_t *out_pa, void **out_handle) {
+    if (!out_va || !out_pa || !out_handle || bytes == 0) return false;
+    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        bytes,
+        0x0000000FFFFFF000ULL);
+    if (!desc) return false;
+    if (desc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        desc->release();
+        return false;
+    }
+    void *va = desc->getBytesNoCopy();
+    IOByteCount segLen = 0;
+    IOPhysicalAddress pa = desc->getPhysicalSegment(0, &segLen);
+    if (!va || !pa || segLen < bytes || (pa & 511ULL) != 0) {
+        desc->complete(kIODirectionInOut);
+        desc->release();
+        return false;
+    }
+    *out_va = reinterpret_cast<vm_offset_t>(va);
+    *out_pa = static_cast<uint64_t>(pa);
+    *out_handle = desc;
+    return true;
+}
+
+extern "C" void dada_cam_free_dma(void *handle) {
+    if (!handle) return;
+    IOBufferMemoryDescriptor *desc = reinterpret_cast<IOBufferMemoryDescriptor *>(handle);
+    desc->complete(kIODirectionInOut);
+    desc->release();
+}
+
+extern "C" void dada_cam_flush_dcache(vm_offset_t va, size_t bytes) {
+    if (va && bytes) {
+        FlushPoC_DcacheRegion(va, bytes);
+    }
+}
+
+extern "C" uint64_t dada_cam_now_us(void) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000ULL;
 }

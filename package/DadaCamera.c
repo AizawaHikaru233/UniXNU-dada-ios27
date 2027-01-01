@@ -3569,6 +3569,117 @@ camera_thread(void *arg, wait_result_t w __unused)
 	}
 }
 
+static bool g_ovx_bus_saved = false;
+void dada_ovx9100_power_down(void);
+
+bool
+dada_ovx9100_power_up_and_init(bool ofilm)
+{
+	extern bool hakios_rpmh_write(const char *name, uint32_t value);
+	static const unsigned pins[] = { PIN_SDA, PIN_SCL, PIN_MCLK, PIN_RESET, PIN_VANA };
+	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+		if (!pin(pins[i])) return false;
+	}
+	pin_out(PIN_RESET, false);
+	us(50000);
+	bob2_touched = true;
+	if (!hakios_rpmh_regulator("bobb2", 0, true, 0)) return false;
+	us(2000);
+	pin_out(PIN_VANA, true);
+	if (!hakios_rpmh_regulator("ldob10", 1800, true, 7)) { power_down(false, false, true); return false; }
+	us(1000);
+	if (!hakios_rpmh_regulator("ldoi1", 1200, true, 7)) { power_down(false, true, true); return false; }
+	us(1000);
+	if (!gcc_camera_branches()) { power_down(false, true, true); return false; }
+	{
+		vm_offset_t camcc = ml_io_map(0x0ade0000UL, 0x20000);
+		if (!camcc) { power_down(false, true, true); return false; }
+		wr(camcc + 0x1134c, rd(camcc + 0x1134c) & ~1u);
+		for (int i = 0; i < 200 && !(rd(camcc + 0x11350) & (1u << 16)); i++) us(10);
+	}
+	if (!mclk(true)) { power_down(true, true, true); return false; }
+	us(1000);
+	pin_out(PIN_RESET, true);
+	us(5000);
+	for (unsigned i = 0; i < sizeof(camera_bus_pins) / sizeof(camera_bus_pins[0]); i++) {
+		vm_offset_t base = pin(camera_bus_pins[i]);
+		saved_bus_config[i] = rd(base);
+		saved_bus_output[i] = rd(base + 4);
+	}
+	g_ovx_bus_saved = true;
+	line(PIN_SDA, true);
+	line(PIN_SCL, true);
+	half_bit();
+	uint16_t id = 0;
+	bool identified = sensor_read(SENSOR_ADDR, CHIP_ID_REG, true, &id);
+	if (!identified && i2c_recover()) {
+		identified = sensor_read(SENSOR_ADDR, CHIP_ID_REG, true, &id);
+	}
+	if (!identified || id != CHIP_ID) {
+		say("OVX9100 power_up_and_init: chip ID mismatch (%#06x)\n", id);
+		dada_ovx9100_power_down();
+		return false;
+	}
+	const struct ovx9100_write *initial = ofilm ? ovx9100_ofilm_init : ovx9100_sunny_init;
+	size_t count = ofilm ? sizeof(ovx9100_ofilm_init) / sizeof(*initial) : sizeof(ovx9100_sunny_init) / sizeof(*initial);
+	if (!sensor_program(initial, count) ||
+	    !sensor_program(ovx9100_mode24, sizeof(ovx9100_mode24) / sizeof(*initial))) {
+		say("OVX9100 init/mode24 programming failed\n");
+		dada_ovx9100_power_down();
+		return false;
+	}
+	return true;
+}
+
+bool
+dada_ovx9100_stream_on(void)
+{
+	return sensor_program(ovx9100_start, sizeof(ovx9100_start) / sizeof(*ovx9100_start)) &&
+	       sensor_stream_state(true);
+}
+
+bool
+dada_ovx9100_stream_off(void)
+{
+	bool ok = sensor_program(ovx9100_stop, sizeof(ovx9100_stop) / sizeof(*ovx9100_stop)) &&
+	          sensor_stream_state(false);
+	if (!ok && i2c_recover()) {
+		ok = sensor_write8(0x0100, 0) && sensor_stream_state(false);
+	}
+	return ok;
+}
+
+bool
+dada_ovx9100_write8(uint16_t reg, uint8_t val)
+{
+	return sensor_write8(reg, val);
+}
+
+void
+dada_ovx9100_power_down(void)
+{
+	if (g_ovx_bus_saved) {
+		for (unsigned i = 0; i < sizeof(camera_bus_pins) / sizeof(camera_bus_pins[0]); i++) {
+			vm_offset_t base = pin(camera_bus_pins[i]);
+			wr(base + 4, saved_bus_output[i] & 2u);
+			wr(base, saved_bus_config[i]);
+		}
+		g_ovx_bus_saved = false;
+	}
+	power_down(true, true, true);
+}
+
+extern void dada_cam_probe_stream_test(void);
+
+static void
+camera_stream_test_thread(void *arg __unused, wait_result_t w __unused)
+{
+	uint32_t wait_s = 35;
+	(void)PE_parse_boot_argn("dadacam_delay", &wait_s, sizeof(wait_s));
+	if (wait_s) delay_for_interval(wait_s * 1000, NSEC_PER_MSEC);
+	dada_cam_probe_stream_test();
+}
+
 void hakios_dada_camera_init(void);
 
 void
@@ -3583,7 +3694,8 @@ hakios_dada_camera_init(void)
 	if (level == 0 || level > 5) {
 		return;
 	}
-	if (kernel_thread_start(camera_thread, (void *)(uintptr_t)level, &thread) == KERN_SUCCESS) {
+	thread_continue_t fn = (level == 5) ? camera_stream_test_thread : camera_thread;
+	if (kernel_thread_start(fn, (void *)(uintptr_t)level, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }
