@@ -21,3 +21,4 @@ dada-development-hotpath-strip.patch
 dada-arm-pfz.patch
 dada-mthp64k-and-rangetlbi.patch
 dada-adreno-sandbox-grant-all.patch
+dada-cmcapture-v57-overlay.patch

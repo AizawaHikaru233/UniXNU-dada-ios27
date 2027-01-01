@@ -238,6 +238,7 @@ static uint32_t g_dma_bytes;
 static uint32_t g_writing_slot;
 static uint32_t g_seq;
 static bool g_running;
+static bool g_clocks_done;
 static bool g_phy_supplies;
 static bool g_smmu_sync_failed;
 static uint8_t g_smmu_slot = 0xffu, g_smmu_bank = 0xffu;
@@ -370,6 +371,7 @@ static bool qchannel_on(uint32_t ctrl_off, uint32_t stat_off) {
 }
 
 static bool clocks_up(void) {
+	if (g_clocks_done) return true;
 	extern bool hakios_rpmh_write(const char *name, uint32_t value);
 	(void)hakios_rpmh_level("mmcx.lvl", 256u);
 	(void)hakios_rpmh_level("mxc.lvl", 256u);
@@ -470,6 +472,7 @@ static bool clocks_up(void) {
 		}
 	}
 	say("clocks up: CSID_VER=%#x VFE_VER=%#x\n", reg_rd(g_csid, 0x000u), reg_rd(g_csid, 0x1000u));
+	g_clocks_done = true;
 	return true;
 }
 
@@ -535,11 +538,8 @@ static void phy3_down(void) {
 		reg_wr(g_phy3, 0x1000u, 1u);
 		udelay_cam(1u);
 	}
-	if (g_phy_supplies) {
-		(void)hakios_rpmh_regulator("ldof1", 880u, false, RPMH_MODE_NONE);
-		(void)hakios_rpmh_regulator("ldog3", 1200u, false, RPMH_MODE_NONE);
-		g_phy_supplies = false;
-	}
+	/* NEVER disable ldog3 (1.2V) or ldof1 (0.88V): shared with DSI display, UFS, and USB PHYs! */
+	g_phy_supplies = false;
 }
 
 /* ---- APPS_SMMU SID 0x1c00 S1 bypass ---- */
@@ -657,14 +657,6 @@ static bool smmu_enable(void) {
 static void smmu_disable(void) {
 	if (g_smmu_slot != 0xffu) {
 		(void)smmu_route(false);
-		reg_wr(g_smmu, SMMU_SMR(g_smmu_slot), 0u);
-		(void)smmu_sync(0);
-		g_smmu_slot = 0xffu;
-	}
-	if (g_smmu_bank != 0xffu && g_smmu) {
-		reg_wr(g_smmu, g_smmu_cb_off + SMMU_SCTLR, 0u);
-		reg_wr(g_smmu, g_smmu_cb_off + SMMU_TLBIASID, g_smmu_bank);
-		(void)smmu_sync(g_smmu_cb_off);
 	}
 }
 

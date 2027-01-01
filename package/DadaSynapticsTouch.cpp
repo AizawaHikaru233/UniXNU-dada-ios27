@@ -759,8 +759,17 @@ void touchThread(void *, wait_result_t) {
         printf("[dada-touch] MMIO map failed\n");
         return;
     }
-    if (!bringUp()) {
-        printf("[dada-touch] Synaptics S3910P bring-up failed\n");
+    bool ok = false;
+    for (int attempt = 1; attempt <= 8; ++attempt) {
+        if (bringUp()) {
+            ok = true;
+            break;
+        }
+        printf("[dada-touch] Synaptics S3910P bring-up attempt %d/8 failed; retrying\n", attempt);
+        sleepMs(250);
+    }
+    if (!ok) {
+        printf("[dada-touch] Synaptics S3910P bring-up failed after 8 attempts\n");
         return;
     }
     printf("[dada-touch] Synaptics S3910P ready (%ux%u, %u objects, %s, poll=%ums)\n",

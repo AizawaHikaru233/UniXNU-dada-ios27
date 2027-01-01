@@ -3,6 +3,7 @@
  * DadaCameraIsp.c - 100% integer (-mgeneral-regs-only safe) GRBG RAW10 -> NV12 ISP
  * with Black-Level Subtraction, Grey-World AWB, sRGB Gamma LUT, and Auto-Exposure.
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "DadaCameraIsp.h"
@@ -54,6 +55,7 @@ void dada_isp_init(DadaIspState *st) {
 	st->exposure_lines = 1200u;
 	st->gain_q8 = 512u;
 	st->avg_luma10 = 180u;
+	st->sharpness = 0u;
 	st->frame_count = 0u;
 }
 
@@ -73,9 +75,10 @@ void dada_isp_raw10_to_nv12_sg(
 	uint32_t b_gain = st ? st->b_gain_q8 : 416u;
 
 	uint64_t sum_r = 0, sum_g = 0, sum_b = 0;
+	uint64_t sharp_sum = 0;
 	uint32_t stat_n = 0;
 
-	/* Row staging buffers (static-sized on stack? No, keep stack < 4 KiB: chunked or static) */
+	/* Row staging buffers */
 	static uint8_t y_row0[4096];
 	static uint8_t y_row1[4096];
 	static uint8_t uv_row[4096];
@@ -95,7 +98,10 @@ void dada_isp_raw10_to_nv12_sg(
 		const uint8_t *r1_even = raw + (size_t)sy1 * src_stride;
 		const uint8_t *r1_odd  = r1_even + src_stride;
 
-		bool collect_stats = (dy >= (dst_h >> 2) && dy < dst_h - (dst_h >> 2) && ((dy & 15u) == 0u));
+		bool in_center_y = (dy >= (dst_h >> 2) && dy < dst_h - (dst_h >> 2));
+		bool collect_stats = in_center_y && ((dy & 15u) == 0u);
+		bool collect_sharp = in_center_y && ((dy & 7u) == 0u);
+		int32_t prev_y = -1;
 
 		for (uint32_t dx = 0; dx < dst_w; dx += 2u) {
 			uint32_t sx0 = ((dx * src_w) / dst_w) & ~1u;
@@ -103,10 +109,12 @@ void dada_isp_raw10_to_nv12_sg(
 			if (sx0 + 1u >= src_w) sx0 = src_w - 2u;
 			if (sx1 + 1u >= src_w) sx1 = src_w - 2u;
 
-			/* GRBG quad for (dx, dy) */
-			uint32_t gr, r, b, gb;
-			read_raw10_pair(r0_even, sx0, &gr, &r);
-			read_raw10_pair(r0_odd,  sx0, &b, &gb);
+			/* Xiaomi 15 OVX9100 Mode 24 effective Bayer phase is BGGR:
+			 *   even row: B, Gb
+			 *   odd  row: Gr, R */
+			uint32_t b, gb, gr, r;
+			read_raw10_pair(r0_even, sx0, &b, &gb);
+			read_raw10_pair(r0_odd,  sx0, &gr, &r);
 			uint32_t g = (gr + gb) >> 1;
 			r = (r > black) ? (r - black) : 0u;
 			g = (g > black) ? (g - black) : 0u;
@@ -131,22 +139,30 @@ void dada_isp_raw10_to_nv12_sg(
 			uv_row[dx]      = (uint8_t)clamp_u32(cb, 16u, 240u);
 			uv_row[dx + 1u] = (uint8_t)clamp_u32(cr, 16u, 240u);
 
-			/* Fast luma for remaining 3 pixels of 2x2 block using G channel */
+			if (collect_sharp && dx >= (dst_w >> 2) && dx < dst_w - (dst_w >> 2)) {
+				if (prev_y >= 0) {
+					int32_t diff = y00 - prev_y;
+					sharp_sum += (uint64_t)(diff < 0 ? -diff : diff);
+				}
+				prev_y = y00;
+			}
+
+			/* Crisp luma for remaining 3 pixels of 2x2 block using actual Green channels (BGGR: p1 on even=Gb, p0 on odd=Gr) */
 			uint32_t p0, p1;
 			read_raw10_pair(r0_even, sx1, &p0, &p1);
-			uint32_t g01 = (p0 > black) ? (p0 - black) : 0u;
+			uint32_t g01 = (p1 > black) ? (p1 - black) : 0u;
 			uint32_t y01 = kSrgbLut[clamp_u32((int32_t)(g01 >> 2), 0u, 255u)];
 			if (video_range) y01 = 16u + ((y01 * 219u) >> 8);
 			y_row0[dx + 1u] = (uint8_t)clamp_u32((int32_t)y01, y_lo, y_hi);
 
-			read_raw10_pair(r1_even, sx0, &p0, &p1);
+			read_raw10_pair(r1_odd, sx0, &p0, &p1);
 			uint32_t g10 = (p0 > black) ? (p0 - black) : 0u;
 			uint32_t y10 = kSrgbLut[clamp_u32((int32_t)(g10 >> 2), 0u, 255u)];
 			if (video_range) y10 = 16u + ((y10 * 219u) >> 8);
 			y_row1[dx] = (uint8_t)clamp_u32((int32_t)y10, y_lo, y_hi);
 
 			read_raw10_pair(r1_even, sx1, &p0, &p1);
-			uint32_t g11 = (p0 > black) ? (p0 - black) : 0u;
+			uint32_t g11 = (p1 > black) ? (p1 - black) : 0u;
 			uint32_t y11 = kSrgbLut[clamp_u32((int32_t)(g11 >> 2), 0u, 255u)];
 			if (video_range) y11 = 16u + ((y11 * 219u) >> 8);
 			y_row1[dx + 1u] = (uint8_t)clamp_u32((int32_t)y11, y_lo, y_hi);
@@ -164,6 +180,7 @@ void dada_isp_raw10_to_nv12_sg(
 		uint32_t mg = (uint32_t)(sum_g / stat_n);
 		uint32_t mb = (uint32_t)(sum_b / stat_n);
 		st->avg_luma10 = mg;
+		st->sharpness = (uint32_t)(sharp_sum > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : sharp_sum);
 		st->frame_count++;
 
 		/* Smooth Grey-World AWB */

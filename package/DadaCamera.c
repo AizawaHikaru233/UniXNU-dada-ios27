@@ -3570,6 +3570,90 @@ camera_thread(void *arg, wait_result_t w __unused)
 }
 
 static bool g_ovx_bus_saved = false;
+static bool g_ak7316_vaf_on = false;
+static bool g_ak7316_ready = false;
+#define DADA_AK7316_ADDR 0x0cu
+
+static bool
+ak7316_write(uint8_t reg, uint8_t b0, uint8_t b1, bool two_bytes)
+{
+	bool ok = i2c_start() && i2c_write((uint8_t)(DADA_AK7316_ADDR << 1)) &&
+	          i2c_write(reg) && i2c_write(b0) &&
+	          (!two_bytes || i2c_write(b1));
+	return i2c_stop() && ok;
+}
+
+static bool
+ak7316_read(uint8_t reg, uint8_t *out, unsigned len)
+{
+	bool ok = i2c_start() && i2c_write((uint8_t)(DADA_AK7316_ADDR << 1)) &&
+	          i2c_write(reg) &&
+	          i2c_start() && i2c_write((uint8_t)(DADA_AK7316_ADDR << 1 | 1));
+	for (unsigned i = 0; ok && i < len; i++) {
+		ok = i2c_read(i + 1u < len, &out[i]);
+	}
+	return i2c_stop() && ok;
+}
+
+bool
+dada_ak7316_set_pos(uint32_t pos)
+{
+	if (!g_ak7316_ready) return false;
+	if (pos < 16u) pos = 16u;
+	if (pos > 700u) pos = 700u;
+	uint32_t raw = (916u + 4u * pos) << 4;
+	return ak7316_write(0x00u, (uint8_t)(raw >> 8), (uint8_t)(raw & 0xffu), true);
+}
+
+static void
+ak7316_bringup(void)
+{
+	g_ak7316_ready = false;
+	if (!g_ak7316_vaf_on) {
+		if (!hakios_rpmh_regulator("ldob8", 3104u, true, 7u)) {
+			say("AK7316: ldob8 3.1V failed\n");
+			return;
+		}
+		g_ak7316_vaf_on = true;
+		us(3000);
+	}
+	uint8_t ctl = 0xffu;
+	if (!ak7316_read(0x02u, &ctl, 1u) || (ctl & ~0x60u) != 0u ||
+	    !ak7316_write(0x02u, 0x00u, 0u, false)) {
+		say("AK7316: probe/wake failed (ctl=%#x)\n", ctl);
+		return;
+	}
+	us(2000);
+	for (unsigned i = 0; i <= 10u; i++) {
+		if (ak7316_read(0x02u, &ctl, 1u) && ctl == 0x00u) {
+			g_ak7316_ready = true;
+			if (dada_ak7316_set_pos(275u)) {
+				us(7000);
+				say("AK7316: awake & preset pos=275 (0x7e00) OK\n");
+				return;
+			}
+			break;
+		}
+		us(500);
+	}
+	say("AK7316: startup verify failed (ctl=%#x)\n", ctl);
+	g_ak7316_ready = false;
+}
+
+static void
+ak7316_teardown(void)
+{
+	if (g_ak7316_ready && g_ovx_bus_saved) {
+		(void)ak7316_write(0x02u, 0x40u, 0u, false);
+		us(200);
+	}
+	g_ak7316_ready = false;
+	if (g_ak7316_vaf_on) {
+		(void)hakios_rpmh_regulator("ldob8", 3104u, false, 0u);
+		g_ak7316_vaf_on = false;
+	}
+}
+
 void dada_ovx9100_power_down(void);
 
 bool
@@ -3583,7 +3667,7 @@ dada_ovx9100_power_up_and_init(bool ofilm)
 	pin_out(PIN_RESET, false);
 	us(50000);
 	bob2_touched = true;
-	if (!hakios_rpmh_regulator("bobb2", 0, true, 0)) return false;
+	if (!hakios_rpmh_regulator("bobb2", 3296u, true, 6u)) return false;
 	us(2000);
 	pin_out(PIN_VANA, true);
 	if (!hakios_rpmh_regulator("ldob10", 1800, true, 7)) { power_down(false, false, true); return false; }
@@ -3628,6 +3712,7 @@ dada_ovx9100_power_up_and_init(bool ofilm)
 		dada_ovx9100_power_down();
 		return false;
 	}
+	ak7316_bringup();
 	return true;
 }
 
@@ -3658,6 +3743,7 @@ dada_ovx9100_write8(uint16_t reg, uint8_t val)
 void
 dada_ovx9100_power_down(void)
 {
+	ak7316_teardown();
 	if (g_ovx_bus_saved) {
 		for (unsigned i = 0; i < sizeof(camera_bus_pins) / sizeof(camera_bus_pins[0]); i++) {
 			vm_offset_t base = pin(camera_bus_pins[i]);

@@ -20,13 +20,6 @@ constexpr uint64_t kRscDrv2Phys = 0x16520000ULL;
 constexpr uint64_t kRscDrv2Size = 0x10000ULL;
 
 constexpr uint32_t kTcsBase = 0xd00u;
-constexpr uint32_t kTcsIrqEnable = 0x00u;
-constexpr uint32_t kTcsIrqStatus = 0x04u;
-constexpr uint32_t kTcsIrqClear = 0x08u;
-constexpr uint32_t kMsgIdWrite4 = (1u << 16) | 8u;
-constexpr uint32_t kMsgIdResponse = (1u << 8);
-constexpr uint32_t kTcsControlEnable = (1u << 16);
-constexpr uint32_t kTcsControlTrigger = (1u << 24);
 
 struct CamMmio {
     IOMemoryDescriptor *desc = nullptr;
@@ -69,43 +62,39 @@ static bool ensureInitLocked() {
 }
 
 static bool rpmhWriteOneLocked(uint32_t addr, uint32_t data) {
-    struct TcsLayout { uint32_t wait, control, status, cmdEnable, msgid, addrOff, dataOff; };
-    TcsLayout tcs = { 0x10u, 0x14u, 0x18u, 0x1cu, 0x30u, 0x34u, 0x38u };
-    const uint32_t id = rd32(gCamRsc.va);
-    if (((id >> 16) & 0xffu) >= 3u) {
-        tcs = { 0x20u, 0x24u, 0x28u, 0x2cu, 0x34u, 0x38u, 0x3cu };
-    }
-    auto reg = [&](uint32_t off) -> vm_offset_t { return gCamRsc.va + kTcsBase + off; };
-    const uint32_t irqEn = rd32(reg(kTcsIrqEnable));
-    for (int i = 0; rd32(reg(tcs.status)) == 0u; ++i) {
+    /* Use ACTIVE TCS 1 so we never collide with DadaCpuFreq/Adreno830 (TCS 0) or DadaUsb (TCS 2). */
+    constexpr uint32_t kCamTcs = 1u;
+    constexpr uint32_t kTcsIrqEnable = 0x00u;
+    const uint32_t drvId = rd32(gCamRsc.va) ? rd32(gCamRsc.va) : (3u << 16);
+    const QcomRscLayout layout = qcom_rsc_layout(drvId);
+    const uint32_t tcsOff = layout.tcs_stride * kCamTcs;
+    for (int i = 0; rd32(gCamRsc.va + kTcsBase + tcsOff + layout.status) == 0u; ++i) {
         if (i > 2000) return false;
         IODelay(100);
     }
-    wr32(reg(tcs.control), rd32(reg(tcs.control)) & ~kTcsControlTrigger);
-    wr32(reg(tcs.control), rd32(reg(tcs.control)) & ~kTcsControlEnable);
-    wr32(reg(kTcsIrqClear), 1u);
-    wr32(reg(tcs.msgid), kMsgIdWrite4 | kMsgIdResponse);
-    wr32(reg(tcs.addrOff), addr);
-    wr32(reg(tcs.dataOff), data);
-    wr32(reg(tcs.wait), 1u);
-    wr32(reg(tcs.cmdEnable), 1u);
-    wr32(reg(kTcsIrqEnable), irqEn | 1u);
-    wr32(reg(tcs.control), kTcsControlEnable);
-    wr32(reg(tcs.control), kTcsControlEnable | kTcsControlTrigger);
+    const uint32_t irqEn = rd32(gCamRsc.va + kTcsBase + kTcsIrqEnable);
+    wr32(gCamRsc.va + kTcsBase + kTcsIrqEnable, irqEn | (1u << kCamTcs));
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&layout, kCamTcs, &addr, &data, 1u, writes, 16u);
+    if (n == 0u) return false;
+    for (unsigned i = 0; i < n; ++i) {
+        wr32(gCamRsc.va + kTcsBase + writes[i].offset, writes[i].value);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
     bool done = false;
     for (int i = 0; i < 2000; ++i) {
-        if ((rd32(reg(kTcsIrqStatus)) & 1u) != 0u) {
+        if ((rd32(gCamRsc.va + kTcsBase + layout.irq_status) & (1u << kCamTcs)) != 0u) {
             done = true;
             break;
         }
         IODelay(100);
     }
-    wr32(reg(tcs.control), rd32(reg(tcs.control)) & ~kTcsControlTrigger);
-    wr32(reg(tcs.control), rd32(reg(tcs.control)) & ~kTcsControlEnable);
-    wr32(reg(tcs.cmdEnable), 0u);
-    wr32(reg(tcs.wait), 0u);
-    wr32(reg(kTcsIrqClear), 1u);
-    wr32(reg(kTcsIrqEnable), irqEn);
+    const unsigned m = qcom_rpmh_finish(&layout, kCamTcs, writes, 16u);
+    for (unsigned i = 0; i < m; ++i) {
+        wr32(gCamRsc.va + kTcsBase + writes[i].offset, writes[i].value);
+    }
+    wr32(gCamRsc.va + kTcsBase + kTcsIrqEnable, irqEn);
+    __asm__ volatile("dsb sy" ::: "memory");
     return done;
 }
 

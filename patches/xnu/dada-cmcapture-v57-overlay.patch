@@ -1,0 +1,32 @@
+Mount /private/var/ngpu/cmcapture-v57 as a read-only union over
+/System/Library/PrivateFrameworks/CMCapture.framework/V57 when cam >= 1.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8826,4 +8826,26 @@
+ 			}
+ 		}
+ 	}
++	{
++		uint32_t cam_enabled = 0;
++		PE_parse_boot_argn("cam", &cam_enabled, sizeof(cam_enabled));
++		if (cam_enabled >= 1) {
++			static const char cam_v57_source[] = "/private/var/ngpu/cmcapture-v57";
++			static const char cam_v57_point[] = "/System/Library/PrivateFrameworks/CMCapture.framework/V57";
++			static volatile int cam_v57_stage, cam_v57_status;
++			vnode_t cvp = NULLVP;
++			if (vnode_lookup(cam_v57_source, 0, &cvp, vfs_context_current()) == 0) {
++				bool is_dir = (vnode_vtype(cvp) == VDIR);
++				vnode_put(cvp);
++				if (is_dir) {
++					native_gpu_addon_mount(p, scratch, 0x600, cam_v57_source, sizeof(cam_v57_source),
++					    cam_v57_point, sizeof(cam_v57_point),
++					    "/System/Library/PrivateFrameworks/CMCapture.framework/V57/BackWide-IQTuning.plist",
++					    "/System/Library/PrivateFrameworks/CMCapture.framework/V57/BringupDefaultOverrides.plist",
++					    &cam_v57_stage, &cam_v57_status);
++					printf("[dada-camera-config] %s=%d/%d\n", cam_v57_source, cam_v57_stage, cam_v57_status);
++				}
++			}
++		}
++	}
+ }

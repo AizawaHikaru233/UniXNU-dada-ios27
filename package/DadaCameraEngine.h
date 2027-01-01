@@ -22,6 +22,7 @@ bool dada_ovx9100_power_up_and_init(bool ofilm);
 bool dada_ovx9100_stream_on(void);
 bool dada_ovx9100_stream_off(void);
 bool dada_ovx9100_write8(uint16_t reg, uint8_t val);
+bool dada_ak7316_set_pos(uint32_t pos);
 void dada_ovx9100_power_down(void);
 
 /* Platform / DMA helpers provided by DadaCameraShim.cpp */

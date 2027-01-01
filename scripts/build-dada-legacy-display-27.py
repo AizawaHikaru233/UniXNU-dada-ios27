@@ -763,6 +763,14 @@ compile_cpp(batt_source, OUT / 'DadaBatteryThermal.o')
 compile_cpp(pkg / 'DadaCameraShim.cpp', OUT / 'DadaCameraShim.o', extra=['-I', str(pkg)])
 compile_c(pkg / 'DadaCamera.c', OUT / 'DadaCamera.o', extra=['-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare', '-Wno-missing-prototypes', '-Wno-format'])
 compile_c(pkg / 'DadaCameraStream.c', OUT / 'DadaCameraStream.o', extra=['-I', str(pkg), '-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare', '-Wno-missing-prototypes'])
+compile_c(pkg / 'DadaCameraIsp.c', OUT / 'DadaCameraIsp.o', extra=['-I', str(pkg), '-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare', '-Wno-missing-prototypes'])
+h16_dir = pkg / 'h16'
+compile_c(h16_dir / 'FuxiAppleH16Abi.c', OUT / 'FuxiAppleH16Abi.o', extra=['-I', str(h16_dir), '-Wno-error', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare', '-Wno-missing-prototypes'])
+compile_cpp(h16_dir / 'FuxiAppleH16CamIn.cpp', OUT / 'FuxiAppleH16CamIn.o', extra=['-I', str(h16_dir), '-Wno-error', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare'])
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_FuxiAppleH16CamIn.cpp',
+     OUT / 'FuxiAppleH16CamIn.o', OUT / 'FuxiAppleH16CamIn.late.o'])
+compile_cpp(pkg / 'DadaCameraH16Backend.cpp', OUT / 'DadaCameraH16Backend.o', extra=['-I', str(pkg), '-I', str(h16_dir), '-Wno-error', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare'])
 
 wifi_dir = DEVICE / 'drivers/DadaWifi'
 wifi_inc = ['-I', str(wifi_dir), '-Wno-error', '-Wno-unused-function', '-Wno-unused-variable',
@@ -782,7 +790,9 @@ archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'LegacyWeakDefaults.o',
      OUT / 'DadaCpuFreq.o', OUT / 'DadaDpuSurvey.o', OUT / 'DadaDpu12Backend.o', OUT / 'DadaBatteryThermal.o',
-     OUT / 'DadaCameraShim.o', OUT / 'DadaCamera.o', OUT / 'DadaCameraStream.o', *wifi_objs,
+     OUT / 'DadaCameraShim.o', OUT / 'DadaCamera.o', OUT / 'DadaCameraStream.o',
+     OUT / 'DadaCameraIsp.o', OUT / 'FuxiAppleH16Abi.o', OUT / 'FuxiAppleH16CamIn.late.o',
+     OUT / 'DadaCameraH16Backend.o', *wifi_objs,
      gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      netstack_late])

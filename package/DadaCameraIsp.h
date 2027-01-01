@@ -16,6 +16,7 @@ typedef struct DadaIspState {
     uint32_t exposure_lines;
     uint32_t gain_q8;
     uint32_t avg_luma10;
+    uint32_t sharpness;
     uint32_t frame_count;
 } DadaIspState;
 
