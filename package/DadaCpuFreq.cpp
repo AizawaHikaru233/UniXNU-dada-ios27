@@ -601,10 +601,16 @@ static void dadaCpuThread(void *param, wait_result_t) {
             wantKhz0 = 2745000u;
             wantKhz1 = 4400000u;
         } else if (gpuHoldTicks > 0u) {
-            // Balanced GPU-active CPU floor (1996/2745 MHz): >3x faster than idle for fast Metal submission
-            // with minimal CPU thermal footprint so Adreno 830 sustains 1100 MHz longer.
-            wantKhz0 = 1996000u;
-            wantKhz1 = 2745000u;
+            // Thermal-aware GPU-active CPU floor:
+            //  - >=85% GPU busy (shader-saturated): 1209/1728 MHz saves ~1-2W CPU heat for GPU 1100 MHz headroom
+            //  - 20-84% GPU busy (ping-pong submit bursts): 1996/2745 MHz keeps Metal submit latency low
+            if (gpuBusy >= 850u) {
+                wantKhz0 = 1209000u;
+                wantKhz1 = 1728000u;
+            } else {
+                wantKhz0 = 1996000u;
+                wantKhz1 = 2745000u;
+            }
         } else if (touchBoost) {
             wantKhz0 = 1996000u;
             wantKhz1 = 3513000u;
