@@ -2,6 +2,8 @@
 #include "ArmSmmu4KPaged.h"
 #define PAGE UINT64_C(4096)
 #define PA_MASK UINT64_C(0x0000fffffffff000)
+#define CONTIG_BIT (UINT64_C(1)<<52)
+#define CONTIG_MASK UINT64_C(0xffff)
 
 typedef ArmSmmu4KPagedSpace Space;
 typedef ArmSmmu4KPagedReservation Reservation;
@@ -233,6 +235,21 @@ static ArmSmmu4KStatus commit_walk(Commit *x,volatile uint64_t *table,unsigned l
             if(next_physical(x,&physical)) {x->fail=lo+(uint64_t)(i-first)*PAGE;status=ArmSmmu4KBadRange;break;}
             table[i]=physical|x->leaf_bits;++s->counters.descriptor_writes;++x->leaves;wrote=1;
         }
+        /* ARMv8 Stage-1 4 KiB Contiguous PTE hint (bit 52): coalesce aligned 16-page (64 KiB)
+         * physically contiguous runs into a single 64 KiB SMMU TLB entry (16x TLB reach). */
+        if(!status) {
+            for(unsigned g=(first+15u)&~15u;g+15u<=last;g+=16u) {
+                const uint64_t p0=table[g]&PA_MASK;
+                if(p0&CONTIG_MASK)continue;
+                int ok=1;
+                for(unsigned k=1;k<16u;++k) {
+                    if(table[g+k]!=((p0+(uint64_t)k*PAGE)|x->leaf_bits)) {ok=0;break;}
+                }
+                if(ok) {
+                    for(unsigned k=0;k<16u;++k)table[g+k]|=CONTIG_BIT;
+                }
+            }
+        }
     } else {
         const uint64_t span=UINT64_C(1)<<shift_of(level);
         for(uint64_t va=lo;va<hi;) {
@@ -324,7 +341,7 @@ static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsign
     if(level==3) {
         for(unsigned i=index_of(s,3,lo),last=index_of(s,3,hi-1);i<=last;++i) {
             const uint64_t entry=table[i];++s->counters.descriptor_reads;
-            if((entry&3)!=3 || (expect && (entry&~PA_MASK)!=bits))return ArmSmmu4KStateMismatch;
+            if((entry&3)!=3 || (expect && (entry&~(PA_MASK|CONTIG_BIT))!=bits))return ArmSmmu4KStateMismatch;
         }
         return ArmSmmu4KSuccess;
     }
@@ -359,6 +376,13 @@ static ArmSmmu4KStatus unmap_walk(Space *s,volatile uint64_t *table,unsigned lev
 {
     if(level==3) {
         const unsigned first=index_of(s,3,lo),last=index_of(s,3,hi-1);
+        /* If a partial unmap splits a 16-entry contiguous block, clear CONTIG_BIT on surviving siblings. */
+        if((first&15u) && (table[first]&CONTIG_BIT)) {
+            for(unsigned i=first&~15u;i<first;++i)table[i]&=~CONTIG_BIT;
+        }
+        if(((last+1u)&15u) && (table[last]&CONTIG_BIT)) {
+            for(unsigned i=last+1u;i<=(last|15u);++i)table[i]&=~CONTIG_BIT;
+        }
         for(unsigned i=first;i<=last;++i) {table[i]=0;++s->counters.descriptor_writes;++x->leaves;}
         if(publish(s,table))return ArmSmmu4KIoError;
         *empty=(first==0 && last==511) || table_empty(s,table);
@@ -563,7 +587,7 @@ static int audit_leaf(Audit *a,uint64_t va,uint64_t entry)
     }
     const uint64_t want=ArmSmmu4KPagedLeaf(&record->attrs,a->run_physical);
     a->run_physical+=PAGE;a->run_left-=PAGE;++a->done;
-    return entry!=want?audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,va):0;
+    return (entry&~CONTIG_BIT)!=want?audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,va):0;
 }
 static int audit_walk(Audit *a,const volatile uint64_t *table,unsigned level,uint64_t base)
 {
