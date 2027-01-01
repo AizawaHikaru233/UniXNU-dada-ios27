@@ -85,8 +85,8 @@ void fillBoard(Adreno830Board *b) {
     b->cb_gpu = 0;
     b->cb_gmu = 2;
     b->smmu_actlr = 0x303;
-    b->memory_mib = 1024;
-    b->render_reserve_mib = 128;
+    b->memory_mib = 3072;
+    b->render_reserve_mib = 256;
     b->qfprom_speedbin_offset = PAGANI_GPU_QFPROM_SPEEDBIN_OFFSET;
     b->speedbin_bits = PAGANI_GPU_SPEEDBIN_BITS;
     const uint32_t speed[] = PAGANI_GPU_BIN_SPEED, skuCount[] = PAGANI_GPU_BIN_SKU_COUNT,

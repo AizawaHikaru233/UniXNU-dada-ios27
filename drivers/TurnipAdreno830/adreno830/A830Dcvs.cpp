@@ -7,7 +7,10 @@
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 #endif
 
-extern "C" {__attribute__((weak)) volatile uint32_t pagani_screen_state;}
+extern "C" {
+__attribute__((weak)) volatile uint32_t pagani_screen_state;
+volatile uint32_t dada_gpu_busy_permille = 0;
+}
 
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
@@ -49,6 +52,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     Sm8750ThermalInit(&thermal_);
     level_=config.initialLevel;bus_=config.initialBus;
     floor_=levelAtLeast(config.minMhz*1000u);
+    thermalCeiling_=0;thermalHotWin_=0;thermalCoolWin_=0;thermalHardHot_=false;
     setAcd(config.acd);
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     governor_=A830Governor{};
@@ -141,6 +145,7 @@ uint8_t A830Dcvs::ceiling() const
 {
     uint8_t ceiling=knobCeiling_;
     if(externalCeiling_)ceiling=min8(ceiling,externalCeiling_);
+    if(thermalCeiling_)ceiling=min8(ceiling,thermalCeiling_);
     if(const uint32_t cap=boostCap(env_.nowNs(env_.context)))ceiling=min8(ceiling,levelAtMost(cap));
     return ceiling?ceiling:1;
 }
@@ -314,6 +319,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
         governor_.pause();
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+        __atomic_store_n(&dada_gpu_busy_permille,0u,__ATOMIC_RELEASE);
         const uint8_t level=wanted(now);
         power_->setTarget(level,busOf(level));
     }
@@ -381,6 +387,7 @@ bool A830Dcvs::measure(uint64_t now,uint32_t *clock)
     if(level_<=1)__atomic_store_n(&stats_.lowBusyNs,stats_.lowBusyNs+busyNs,__ATOMIC_RELAXED);
     statusBusyNs_+=busyNs;statusNs_+=span;
     lastBusyPermille_=uint32_t(busyNs*1000/span);
+    __atomic_store_n(&dada_gpu_busy_permille,lastBusyPermille_,__ATOMIC_RELEASE);
     *clock=uint32_t(khzNs/span);
     return true;
 }
@@ -397,6 +404,7 @@ void A830Dcvs::window(uint64_t now)
         governor_.pause();
         updateWakeTargets();
         __atomic_store_n(&idle_,true,__ATOMIC_SEQ_CST);
+        __atomic_store_n(&dada_gpu_busy_permille,0u,__ATOMIC_RELEASE);
         return;
     }
     governor_.window(now,clock,lastBusyPermille_);
@@ -462,10 +470,47 @@ void A830Dcvs::sampleThermal()
 {
     Sm8750TsensSample sample;
     const int read=Sm8750TsensReadGpu(tsens_,&sample);
-    Sm8750ThermalUpdate(&thermal_,read,&sample);   /* the zone (Unknown, Critical) and the last usable reading: reported only */
-    if(thermal_.ever_valid)stats_.tempDeci=thermal_.last_deci;
+    Sm8750ThermalUpdate(&thermal_,read,&sample);
+    if(thermal_.ever_valid) {
+        stats_.tempDeci=thermal_.last_deci;
+        /* Built-in GPU die thermal ladder (16 ms DCVS window) so sustained 1100 MHz never trips
+         * the SM8750 115 C hardware TSENS PS_HOLD reset while preserving full ambient headroom:
+         *  - >= 110 C: emergency clamp to 660 MHz until < 100 C
+         *  - >= 104 C: step down 1 OPP / ~200 ms down to 832 MHz floor
+         *  - <   98 C: step up 1 OPP / ~200 ms back to full knobCeiling_ (1100 MHz) */
+        const int32_t t=stats_.tempDeci;
+        const uint8_t hardFloor=levelAtMost(660000u);
+        const uint8_t stepFloor=levelAtMost(832000u);
+        if(t>=1100) {
+            thermalHardHot_=true;
+            thermalCeiling_=hardFloor;
+            thermalHotWin_=0;
+            thermalCoolWin_=0;
+        } else if(thermalHardHot_) {
+            if(t<1000)thermalHardHot_=false;
+            else thermalCeiling_=hardFloor;
+        } else if(t>=1040) {
+            thermalCoolWin_=0;
+            if(++thermalHotWin_>=12u) {
+                thermalHotWin_=0;
+                const uint8_t cur=thermalCeiling_?thermalCeiling_:knobCeiling_;
+                if(cur>stepFloor)thermalCeiling_=cur-1u;
+            }
+        } else if(t<980) {
+            thermalHotWin_=0;
+            if(thermalCeiling_ && ++thermalCoolWin_>=12u) {
+                thermalCoolWin_=0;
+                if(thermalCeiling_+1u<knobCeiling_)++thermalCeiling_;
+                else thermalCeiling_=0;
+            }
+        } else {
+            thermalHotWin_=0;
+            thermalCoolWin_=0;
+        }
+    }
     stats_.zone=uint8_t(thermal_.zone);
-    stats_.limiting=externalCeiling_ && externalCeiling_<knobCeiling_;
+    stats_.limiting=(externalCeiling_ && externalCeiling_<knobCeiling_) ||
+                    (thermalCeiling_ && thermalCeiling_<knobCeiling_);
     publishThermal(true);
 }
 

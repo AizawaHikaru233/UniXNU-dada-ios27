@@ -21,6 +21,7 @@ extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import
 extern volatile int32_t dada_tsens_c0_dc __attribute__((weak_import));
 extern volatile int32_t dada_tsens_c1_dc __attribute__((weak_import));
 extern volatile int32_t dada_batt_temp_cc __attribute__((weak_import));
+extern volatile uint32_t dada_gpu_busy_permille __attribute__((weak_import));
 extern boolean_t (*arm64_platform_idle_enter_hook)(void *cpu_id, boolean_t no_local_timer,
     boolean_t (*migrate_local_timers)(void)) __attribute__((weak_import));
 void sheng_cpufreq_probe(void);
@@ -258,8 +259,8 @@ static bool rpmhVoteBcm(const char *name, uint32_t value) {
 }
 
 // Activate SM8750 LLCC v6 system cache slices for CPU (CPUSS 5 MiB), page-table walker (MMUHWT 768 KiB),
-// and write cache (WRCACHE 512 KiB) via broadcast-OR (0x26800000) & bank0 (0x24800000).
-// GPU (SCID 9) and ADSP ISLAND1 (SCID 12) remain owned by Adreno830 / ADSP.
+// write cache (WRCACHE 512 KiB), and GPU (GPU 5632 KiB SCID 9 + GPUHTW 512 KiB SCID 11) via
+// broadcast-OR (0x26800000) & bank0 (0x24800000). A830Cp tags GPU traffic with SCID 9 via GBIF_SCACHE_CNTL0/1.
 static uint32_t activateCpuLlccSlices() {
     constexpr uint64_t kLlccOrPa = 0x26800000ULL;
     constexpr uint64_t kLlccBank0Pa = 0x24800000ULL;
@@ -280,11 +281,13 @@ static uint32_t activateCpuLlccSlices() {
         printf("[dada-cpu] LLCC ver=%#x banks=0 (skip)\n", ver);
         return 0u;
     }
-    struct LlccSlice { const char *name; uint32_t id, kib, priority; bool fixed; bool writeScid; };
+    struct LlccSlice { const char *name; uint32_t id, kib, priority; bool fixed; bool writeScid; bool writeScidCacheable; };
     static const LlccSlice kSlices[] = {
-        { "CPUSS",   1u,  5120u, 1u, false, true  },
-        { "MMUHWT",  18u, 768u,  1u, true,  false },
-        { "WRCACHE", 31u, 512u,  1u, true,  false },
+        { "CPUSS",   1u,  5120u, 1u, false, true,  false },
+        { "GPU",     9u,  5632u, 1u, true,  true,  true  },
+        { "GPUHTW",  11u, 512u,  1u, true,  false, false },
+        { "MMUHWT",  18u, 768u,  1u, true,  false, false },
+        { "WRCACHE", 31u, 512u,  1u, true,  false, false },
     };
     uint32_t activeMask = 0u;
     for (unsigned i = 0; i < sizeof(kSlices) / sizeof(kSlices[0]); ++i) {
@@ -300,7 +303,8 @@ static uint32_t activateCpuLlccSlices() {
         for (uint32_t w = 0; w < 10u; ++w) {
             const vm_offset_t at = any.va + (w < 2u ? (0x42080u + 8u * w) : (0x42008u + 8u * (w - 2u)));
             uint32_t v = rd32(at) & ~(1u << s.id);
-            if (w == 0u && s.writeScid) v |= (1u << s.id); // LLCC_TRP_WRS_EN (0x42080)
+            if (w == 0u && s.writeScid) v |= (1u << s.id);          // LLCC_TRP_WRS_EN (0x42080)
+            if (w == 1u && s.writeScidCacheable) v |= (1u << s.id); // LLCC_TRP_WRS_CACHEABLE_EN (0x42088)
             wr32(at, v);
         }
         __asm__ volatile("dsb sy" ::: "memory");
@@ -479,6 +483,7 @@ static void dadaCpuThread(void *param, wait_result_t) {
     (void)host_statistics(host_priv_self(), HOST_CPU_LOAD_INFO, reinterpret_cast<host_info_t>(&prev), &cnt);
     uint32_t mcHoldTicks = 0u;
     uint32_t scHoldTicks = 0u;
+    uint32_t gpuHoldTicks = 0u;
     uint32_t thermCapLvl[2] = {
         gDomains >= 1u ? gDom[0].topSustained : 0u,
         gDomains >= 2u ? gDom[1].topSustained : 0u,
@@ -574,6 +579,11 @@ static void dadaCpuThread(void *param, wait_result_t) {
         //    to prevent 100 Hz tick quantization dips during single-core subtests.
         //  - Touch boost: snappy UI 1996M / 3513M
         //  - Idle (after hold expires): 600M / 1017M + PSCI C4 retention
+        const uint32_t gpuBusy = (&dada_gpu_busy_permille)
+            ? __atomic_load_n(&dada_gpu_busy_permille, __ATOMIC_ACQUIRE) : 0u;
+        if (gpuBusy >= 200u && battCapState == 0u) {
+            gpuHoldTicks = 12u; // 300 ms hold while GPU is actively working (>=20% busy) and battery <46C
+        }
         uint32_t wantKhz0 = 600000u;
         uint32_t wantKhz1 = 1017000u;
         if (busyCoresX10 > 18u) {
@@ -590,6 +600,11 @@ static void dadaCpuThread(void *param, wait_result_t) {
             --scHoldTicks;
             wantKhz0 = 2745000u;
             wantKhz1 = 4400000u;
+        } else if (gpuHoldTicks > 0u) {
+            // Balanced GPU-active CPU floor (1996/2745 MHz): >3x faster than idle for fast Metal submission
+            // with minimal CPU thermal footprint so Adreno 830 sustains 1100 MHz longer.
+            wantKhz0 = 1996000u;
+            wantKhz1 = 2745000u;
         } else if (touchBoost) {
             wantKhz0 = 1996000u;
             wantKhz1 = 3513000u;
@@ -597,6 +612,7 @@ static void dadaCpuThread(void *param, wait_result_t) {
             wantKhz0 = 600000u;
             wantKhz1 = 1017000u;
         }
+        if (gpuHoldTicks > 0u) --gpuHoldTicks;
 
         if (battCapState == 2u) {
             if (wantKhz0 > 2361000u) wantKhz0 = 2361000u;

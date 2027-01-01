@@ -38,7 +38,7 @@ struct A830DcvsConfig {
     bool abVote=false;                  /* send an AB vote (needs HFI M7 GET_VALUE GMU_AB_VOTE == 1) */
     uint8_t initialLevel=2,initialBus=2;/* the M9 vote of S5 */
     uint32_t windowMs=16;
-    uint32_t idleMs=64;                 /* without a submission, with nothing in flight: the floor */
+    uint32_t idleMs=200;                /* without a submission, with nothing in flight: the floor */
     uint32_t idleWindowMs=0;            /* the window while idle, a submission wakes the thread anyway (0: windowMs) */
     /* A submission this long after the previous one begins a burst (machdep.sm8750_gpu_busy; Android's 80 ms KGSL idle timer). */
     uint32_t burstGapMs=80;
@@ -146,6 +146,9 @@ private:
     /* levels */
     uint8_t level_=0,bus_=0,floor_=1,knobCeiling_=1;
     uint8_t externalCeiling_=0;         /* the level of adreno830_dcvs_set_ceiling's kHz, 0 = none */
+    uint8_t thermalCeiling_=0;          /* built-in GPU die thermal ladder ceiling (0 = none) */
+    uint32_t thermalHotWin_=0,thermalCoolWin_=0;
+    bool thermalHardHot_=false;
     uint64_t levelSince_=0;
     /* a vote the GMU refused: not sent again before the next window's decision */
     uint8_t refusedLevel_=0,refusedBus_=0;

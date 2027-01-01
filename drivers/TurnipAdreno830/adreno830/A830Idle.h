@@ -14,7 +14,7 @@
 enum : uint32_t {A830PanelCxVlvl=0x140,A830HostMxVlvl=0x40};
 
 struct A830IdleConfig {
-    uint32_t idleMs=1000;      /* sm8750-gpu-idle-ms */
+    uint32_t idleMs=3000;      /* sm8750-gpu-idle-ms: avoid 628ms cold GMU reloads across short workload gaps */
     uint32_t windowMs=250;     /* the DCVS window while nothing runs; a submission wakes the DCVS anyway */
 };
 

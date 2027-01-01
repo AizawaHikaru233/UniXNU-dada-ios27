@@ -14,14 +14,14 @@
 class A830Governor {
 public:
     enum : uint32_t {
-        BusyTarget=750,                                /* permille: above it fewer seconds of a 120 Hz load reach 115 fps */
+        BusyTarget=550,                                /* permille: keep ping-pong compute workloads ramping up to ceiling */
         BusySlow=450,                                  /* of the slow frames': below half, where the same work fits in one refresh */
-        BusyFull=900,                                  /* the window says nothing about how much more there is */
+        BusyFull=750,                                  /* >=75% busy ramps immediately to ceiling */
         FrameMargin=1100,
         Windows=6,                                     /* outlasts the pause that counts as idle: what a load asked for is there when it resumes */
         LateFrames=8,                                  /* in a row, for all the clock did */
         SlowFrames=8,                                  /* in a row, two refreshes apart or more */
-        ResumeKhz=700000,                              /* the desktop's full frame, 4 million cycles, inside a 120 Hz refresh */
+        ResumeKhz=967000,                              /* wake to 967 MHz (avoids 222->1100 MHz inrush spike; ramps to 1100 in 16 ms) */
     };
     static constexpr uint64_t GiveUpNs=1000000000;
 
