@@ -760,6 +760,8 @@ dpu12_source = pkg / 'DadaDpu12Backend.cpp'
 compile_cpp(dpu12_source, OUT / 'DadaDpu12Backend.o', extra=['-I', str(ROOT / 'drivers/GopFramebuffer')])
 batt_source = pkg / 'DadaBatteryThermal.cpp'
 compile_cpp(batt_source, OUT / 'DadaBatteryThermal.o')
+compile_cpp(pkg / 'DadaCameraShim.cpp', OUT / 'DadaCameraShim.o', extra=['-I', str(pkg)])
+compile_c(pkg / 'DadaCamera.c', OUT / 'DadaCamera.o', extra=['-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare', '-Wno-missing-prototypes', '-Wno-format'])
 
 wifi_dir = DEVICE / 'drivers/DadaWifi'
 wifi_inc = ['-I', str(wifi_dir), '-Wno-error', '-Wno-unused-function', '-Wno-unused-variable',
@@ -778,7 +780,8 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'LegacyWeakDefaults.o',
-     OUT / 'DadaCpuFreq.o', OUT / 'DadaDpuSurvey.o', OUT / 'DadaDpu12Backend.o', OUT / 'DadaBatteryThermal.o', *wifi_objs,
+     OUT / 'DadaCpuFreq.o', OUT / 'DadaDpuSurvey.o', OUT / 'DadaDpu12Backend.o', OUT / 'DadaBatteryThermal.o',
+     OUT / 'DadaCameraShim.o', OUT / 'DadaCamera.o', *wifi_objs,
      gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      netstack_late])

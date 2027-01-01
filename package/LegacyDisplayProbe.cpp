@@ -41,6 +41,8 @@ extern "C" volatile uint32_t fuxi_netstack_opens, fuxi_netstack_props;
 extern "C" void native_keystore_probe(void);
 extern "C" void sheng_thermal_probe(void);
 extern "C" void sheng_cpufreq_probe(void);
+extern "C" void hakios_dada_camera_init(void);
+extern "C" void dada_camera_dump_log(uint32_t sec);
 extern "C" void sheng_thermal_level_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" void sheng_board_clock_probe(void) __attribute__((weak_import));
@@ -1019,6 +1021,7 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                        &native_mic_capture ? (int)native_mic_capture[3] : 0);
             }
             if (&native_camera_stats || &native_uvc_stats || &native_flash_stats) {
+                dada_camera_dump_log(sec);
                 printf("[fuxi-cam t=%us] cam=%d(%d/%d/%d/%d) id=%#x/%#x perr=%d/%d rpmh=%#x fr=%d/%d | uvc=%u p=%u d=%u ep=%u c=%u pr=%u/%u f=%u | flash=%d ppid=%#x apid=%d lvl=%d ma=%d st=%#x\n",
                        sec,
                        &native_camera_stats ? (int)native_camera_stats[0] : -1,
@@ -1363,6 +1366,7 @@ void native_legacy_display_late_probe(void) {
                         native_hid_input_probe();
                         dada_usb_probe();
                         dada_wifi_probe();
+                        hakios_dada_camera_init();
                         dada_baseband_probe();
                         return;
                     }
