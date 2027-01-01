@@ -77,37 +77,63 @@
  			return processor;
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
-@@ -3336,6 +3336,29 @@
+@@ -3336,6 +3336,55 @@
  
  #endif /* !SCHED_TEST_HARNESS */
  
 +#if defined(ARM64_BOARD_CONFIG_BCM2837) && !CONFIG_SCHED_EDGE
++static inline bool
++dada_thread_prefers_med(thread_t thread)
++{
++	return get_threadtask(thread) == kernel_task ||
++	       thread->th_sched_bucket == TH_BUCKET_SHARE_BG ||
++	       thread->th_sched_bucket == TH_BUCKET_SHARE_UT;
++}
++
 +static bool
 +dada_clutch_thread_avoid_processor(processor_t processor, thread_t thread, __unused ast_t reason)
 +{
-+	if (processor == PROCESSOR_NULL || thread == THREAD_NULL || processor->first_timeslice) {
++	if (processor == PROCESSOR_NULL || thread == THREAD_NULL) {
 +		return false;
 +	}
-+	const bool is_bg = (get_threadtask(thread) == kernel_task ||
-+	    thread->th_sched_bucket == TH_BUCKET_SHARE_BG ||
-+	    thread->th_sched_bucket == TH_BUCKET_SHARE_UT);
++	const bool is_bg = dada_thread_prefers_med(thread);
 +	const uint64_t prime_mask = (UINT64_C(1) << 6) | (UINT64_C(1) << 7);
 +	const uint64_t med_mask = 0x3full;
 +	const uint64_t idle = os_atomic_load(&processor->processor_set->cpu_state_map[PROCESSOR_IDLE], relaxed);
++	/* Promote FG/IN/DF user threads off medium cores immediately when a Prime core is idle. */
 +	if (!is_bg && processor->cpu_id < 6 && (idle & prime_mask) != 0) {
 +		return true;
 +	}
-+	if (is_bg && processor->cpu_id >= 6 && (idle & med_mask) != 0) {
++	if (is_bg && !processor->first_timeslice && processor->cpu_id >= 6 && (idle & med_mask) != 0) {
 +		return true;
 +	}
 +	return false;
++}
++
++/* Invoked with pset locked when a processor goes idle; must return with pset unlocked. */
++static bool
++dada_clutch_processor_balance(processor_t processor, processor_set_t pset)
++{
++	if (processor != PROCESSOR_NULL && processor->cpu_id >= 6) {
++		uint64_t running_med = pset->cpu_state_map[PROCESSOR_RUNNING] & 0x3full;
++		for (int cpuid = lsb_first(running_med); cpuid >= 0; cpuid = lsb_next(running_med, cpuid)) {
++			processor_t med = processor_array[cpuid];
++			thread_t cur = med ? med->active_thread : THREAD_NULL;
++			if (cur != THREAD_NULL && !med->current_is_bound &&
++			    !(cur->state & TH_IDLE) && !dada_thread_prefers_med(cur)) {
++				cause_ast_check(med);
++				break;
++			}
++		}
++	}
++	return sched_SMT_balance(processor, pset);
 +}
 +#endif
 +
  const struct sched_dispatch_table sched_clutch_dispatch = {
  	.sched_name                                     = "clutch",
  	.init                                           = sched_clutch_init,
-@@ -3356,8 +3379,13 @@
+@@ -3356,8 +3405,13 @@
  	.processor_runq_count                           = sched_clutch_runq_count,
  	.processor_bound_count                          = sched_clutch_processor_bound_count,
  	.multiple_psets_enabled                         = TRUE,
@@ -121,3 +147,15 @@
  	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
  	.cpu_init_completed                             = NULL,
  	.thread_eligible_for_pset                       = NULL,
+@@ -3385,7 +3439,11 @@
+ 	.quantum_expire                                 = sched_default_quantum_expire,
+ 	.processor_runq_stats_count_sum                 = sched_clutch_runq_stats_count_sum,
+ 	.thread_update_scan                             = sched_clutch_thread_update_scan,
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !CONFIG_SCHED_EDGE
++	.processor_balance                              = dada_clutch_processor_balance,
++#else
+ 	.processor_balance                              = sched_SMT_balance,
++#endif
+ 	.qos_max_parallelism                            = sched_qos_max_parallelism,
+ 	.check_spill                                    = sched_check_spill,
+ 	.ipi_policy                                     = sched_ipi_policy,

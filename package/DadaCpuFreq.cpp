@@ -280,11 +280,11 @@ static uint32_t activateCpuLlccSlices() {
         printf("[dada-cpu] LLCC ver=%#x banks=0 (skip)\n", ver);
         return 0u;
     }
-    struct LlccSlice { const char *name; uint32_t id, kib, priority; bool fixed; };
+    struct LlccSlice { const char *name; uint32_t id, kib, priority; bool fixed; bool writeScid; };
     static const LlccSlice kSlices[] = {
-        { "CPUSS",   1u,  5120u, 1u, false },
-        { "MMUHWT",  18u, 768u,  1u, true  },
-        { "WRCACHE", 31u, 512u,  1u, true  },
+        { "CPUSS",   1u,  5120u, 1u, false, true  },
+        { "MMUHWT",  18u, 768u,  1u, true,  false },
+        { "WRCACHE", 31u, 512u,  1u, true,  false },
     };
     uint32_t activeMask = 0u;
     for (unsigned i = 0; i < sizeof(kSlices) / sizeof(kSlices[0]); ++i) {
@@ -299,7 +299,9 @@ static uint32_t activateCpuLlccSlices() {
         __asm__ volatile("dsb sy" ::: "memory");
         for (uint32_t w = 0; w < 10u; ++w) {
             const vm_offset_t at = any.va + (w < 2u ? (0x42080u + 8u * w) : (0x42008u + 8u * (w - 2u)));
-            wr32(at, rd32(at) & ~(1u << s.id));
+            uint32_t v = rd32(at) & ~(1u << s.id);
+            if (w == 0u && s.writeScid) v |= (1u << s.id); // LLCC_TRP_WRS_EN (0x42080)
+            wr32(at, v);
         }
         __asm__ volatile("dsb sy" ::: "memory");
         wr32(ctrl, (1u << 1) | (1u << 0));
@@ -475,7 +477,8 @@ static void dadaCpuThread(void *param, wait_result_t) {
     host_cpu_load_info_data_t prev = {};
     mach_msg_type_number_t cnt = HOST_CPU_LOAD_INFO_COUNT;
     (void)host_statistics(host_priv_self(), HOST_CPU_LOAD_INFO, reinterpret_cast<host_info_t>(&prev), &cnt);
-    uint32_t idleStreak = 0u;
+    uint32_t mcHoldTicks = 0u;
+    uint32_t scHoldTicks = 0u;
     uint32_t thermCapLvl[2] = {
         gDomains >= 1u ? gDom[0].topSustained : 0u,
         gDomains >= 2u ? gDom[1].topSustained : 0u,
@@ -564,30 +567,33 @@ static void dadaCpuThread(void *param, wait_result_t) {
         if (battCapState == 0u && battCc >= 4600) battCapState = 1u;
         else if (battCapState == 1u && battCc < 4400) battCapState = 0u;
 
-        // Decoupled demand:
-        //  - Multi-core (>2 cores busy): both clusters full OPP (3532 / 4320 MHz)
-        //  - 1-2 cores busy: P-core full 4320M, E-cluster 3321M (8E efficiency knee, prevents SC spill dips)
+        // Decoupled demand with asymmetric down-hysteresis:
+        //  - Multi-core (>1.8 cores busy): full OPP (3532 / 4320 MHz) + 300 ms hold
+        //    to prevent barrier/sync valleys from chopping medium cluster to 2400 MHz.
+        //  - 1-2 cores busy (>=0.4 core): P-core 4320M, M-cluster 2745M + 250 ms hold
+        //    to prevent 100 Hz tick quantization dips during single-core subtests.
         //  - Touch boost: snappy UI 1996M / 3513M
-        //  - Idle (after 200 ms hysteresis): 600M / 1017M
+        //  - Idle (after hold expires): 600M / 1017M + PSCI C4 retention
         uint32_t wantKhz0 = 600000u;
         uint32_t wantKhz1 = 1017000u;
-        if (busyCoresX10 > 20u) {
-            idleStreak = 0u;
+        if (busyCoresX10 > 18u) {
+            mcHoldTicks = 12u; // 300 ms hold at 25 ms tick
+            scHoldTicks = 10u; // 250 ms hold
+        } else if (busyCoresX10 >= 4u) {
+            scHoldTicks = 10u;
+        }
+        if (mcHoldTicks > 0u) {
+            --mcHoldTicks;
             wantKhz0 = 3600000u;
             wantKhz1 = 4400000u;
-        } else if (busyCoresX10 >= 5u) {
-            idleStreak = 0u;
-            wantKhz0 = 2400000u;
+        } else if (scHoldTicks > 0u) {
+            --scHoldTicks;
+            wantKhz0 = 2745000u;
             wantKhz1 = 4400000u;
         } else if (touchBoost) {
-            idleStreak = 0u;
             wantKhz0 = 1996000u;
             wantKhz1 = 3513000u;
         } else {
-            if (idleStreak < 8u) {
-                ++idleStreak;
-                continue;
-            }
             wantKhz0 = 600000u;
             wantKhz1 = 1017000u;
         }
