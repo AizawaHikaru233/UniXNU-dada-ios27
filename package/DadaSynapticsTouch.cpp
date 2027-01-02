@@ -31,6 +31,7 @@ volatile int native_touch_last_y;
 volatile uint32_t native_touch_irq_stats[4];
 void sm8750_gpu_input_boost(void) __attribute__((weak_import));
 void dada_cpu_input_boost(void) __attribute__((weak_import));
+void dada_cpu_launch_boost(uint32_t ms) __attribute__((weak_import));
 }
 
 namespace {
@@ -776,15 +777,37 @@ void touchThread(void *, wait_result_t) {
            gMaxX, gMaxY, gMaxObjects, gUseBitbang ? "bitbang" : "geni", pollMs);
 
     uint64_t nextLog = cntpct() + gCntFrq * 30ULL;
+    uint64_t lastActive = cntpct();
+    bool wasTouching = false;
     for (;;) {
-        for (int n = 0; n < 32 && pollOnce(); ++n) {}
-        if (cntpct() >= nextLog) {
-            nextLog = cntpct() + gCntFrq * 30ULL;
+        bool hadActivity = false;
+        for (int n = 0; n < 32 && pollOnce(); ++n) {
+            hadActivity = true;
+        }
+        const uint64_t now = cntpct();
+        const bool touchingNow = (native_touch_contacts != 0u);
+        if (hadActivity || touchingNow) {
+            lastActive = now;
+        }
+        // Trigger a short Race-to-Idle launch pulse on finger lift (tap-to-open App / link).
+        if (wasTouching && !touchingNow && (&dada_cpu_launch_boost)) {
+            dada_cpu_launch_boost(160u);
+        }
+        wasTouching = touchingNow;
+        if (now >= nextLog) {
+            nextLog = now + gCntFrq * 30ULL;
             printf("[dada-touch] msgs=%u touch=%u bad=%u hid=%u last=(%d,%d) int=%u\n",
                    gMessages, gTouchReports, gBadReads, native_touch_hid_reports,
                    native_touch_last_x, native_touch_last_y, gpioGet(kPinInt) ? 1u : 0u);
         }
-        sleepMs(pollMs);
+        // Adaptive idle backoff: 4ms (250Hz) while touching / within 1s, 12ms after 1s, 25ms after 10s.
+        const uint64_t idleTicks = (now > lastActive) ? (now - lastActive) : 0ULL;
+        uint32_t curPollMs = pollMs;
+        if (!touchingNow) {
+            if (idleTicks >= gCntFrq * 10ULL) curPollMs = (pollMs < 25u) ? 25u : pollMs;
+            else if (idleTicks >= gCntFrq) curPollMs = (pollMs < 12u) ? 12u : pollMs;
+        }
+        sleepMs(curPollMs);
     }
 }
 }  // namespace

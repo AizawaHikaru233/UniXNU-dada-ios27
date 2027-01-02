@@ -102,7 +102,6 @@ static void dadaVideoWorker(void *, wait_result_t) {
     IOSleep(3500u);
 
     IOService *platform = IOService::getPlatform();
-    dadaActivateLlcc(platform);
 
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
@@ -147,6 +146,7 @@ static void dadaVideoWorker(void *, wait_result_t) {
 } // namespace
 
 extern "C" void dada_video_probe(void) {
+    dadaActivateLlcc(IOService::getPlatform());
     uint32_t lvl = 0;
     PE_parse_boot_argn("sm8750-video", &lvl, sizeof(lvl));
     if (lvl == 0) return;

@@ -27,6 +27,7 @@ extern boolean_t (*arm64_platform_idle_enter_hook)(void *cpu_id, boolean_t no_lo
 void sheng_cpufreq_probe(void);
 void fuxi_cpufreq_display_power(bool on);
 void dada_cpu_input_boost(void);
+void dada_cpu_launch_boost(uint32_t ms);
 size_t fuxi_cpufreq_snap_line(char *out, size_t capacity);
 }
 
@@ -84,10 +85,12 @@ static uint32_t gScmiVersion = 0;
 static volatile uint32_t gCpuStage = 0;
 static volatile uint32_t gDdrVoted = 0;
 static volatile uint32_t gDdrIb = 0;
+static volatile uint32_t gDdrCurIb = 0;
 static volatile uint32_t gProbeStarted = 0;
 static volatile bool gReady = false;
 static volatile bool gDisplayOn = true;
 static volatile uint64_t gInputBoostUntilUs = 0;
+static volatile uint64_t gLaunchBoostUntilUs = 0;
 static volatile uint32_t gLastBusyPct = 0;
 static volatile uint32_t gGovChanges = 0;
 static volatile uint64_t gPsciRetOk = 0;
@@ -256,6 +259,19 @@ static bool rpmhVoteBcm(const char *name, uint32_t value) {
     const uint32_t addr = rpmhAddress(name);
     if (!addr) return false;
     return rpmhWriteOne(addr, value);
+}
+
+static void applyDdrIb(uint32_t ib) {
+    if (gDdrIb == 0u || !gCmdDb.va || !gRsc.va) return;
+    if (ib > gDdrIb) ib = gDdrIb;
+    if (ib == __atomic_load_n(&gDdrCurIb, __ATOMIC_RELAXED)) return;
+    const uint32_t v = (1u << 30) | (1u << 29) | ((ib & 0x3fffu) << 14) | (ib & 0x3fffu);
+    const uint32_t en = (1u << 30) | (1u << 29) | 1u;
+    (void)rpmhVoteBcm("SH1", en);
+    (void)rpmhVoteBcm("SH0", v);
+    (void)rpmhVoteBcm("MC0", v);
+    (void)rpmhVoteBcm("ACV", (ib >= 0x1000u) ? en : ((1u << 30) | (1u << 29)));
+    __atomic_store_n(&gDdrCurIb, ib, __ATOMIC_RELEASE);
 }
 
 // Activate SM8750 LLCC v6 system cache slices for CPU (CPUSS 5 MiB), page-table walker (MMUHWT 768 KiB),
@@ -458,6 +474,7 @@ static void dadaCpuThread(void *param, wait_result_t) {
             const bool mc0 = rpmhVoteBcm("MC0", v);
             const bool acv = rpmhVoteBcm("ACV", en);
             gDdrVoted = (mc0 ? 1u : 0u) | (sh0 ? 2u : 0u) | (acv ? 4u : 0u) | (sh1 ? 8u : 0u);
+            __atomic_store_n(&gDdrCurIb, ib, __ATOMIC_RELEASE);
             printf("[dada-cpu] DDR BCM vote %#x (ib=%#x): SH1=%s SH0=%s MC0=%s ACV=%s\n",
                    v, ib, sh1 ? "ok" : "fail", sh0 ? "ok" : "fail", mc0 ? "ok" : "fail", acv ? "ok" : "fail");
         } else {
@@ -483,7 +500,9 @@ static void dadaCpuThread(void *param, wait_result_t) {
     (void)host_statistics(host_priv_self(), HOST_CPU_LOAD_INFO, reinterpret_cast<host_info_t>(&prev), &cnt);
     uint32_t mcHoldTicks = 0u;
     uint32_t scHoldTicks = 0u;
+    uint32_t lightHoldTicks = 0u;
     uint32_t gpuHoldTicks = 0u;
+    uint32_t ddrHighHoldTicks = 0u;
     uint32_t thermCapLvl[2] = {
         gDomains >= 1u ? gDom[0].topSustained : 0u,
         gDomains >= 2u ? gDom[1].topSustained : 0u,
@@ -492,23 +511,13 @@ static void dadaCpuThread(void *param, wait_result_t) {
     uint32_t hotTicks[2] = {0u, 0u};
     bool hardHot[2] = {false, false};
     uint32_t battCapState = 0u; // 0=normal, 1=>=46C cap, 2=>=49C cap
-    uint32_t govTicks = 0u;
-    bool ddrRefreshed = false;
 
     for (;;) {
-        sleepMs(25);
-        ++govTicks;
-        // One-shot DDR max refresh at ~15s (after Adreno830 S2/S5) to guarantee peak LPDDR5X-9600 (0x3fff).
-        if (!ddrRefreshed && govTicks >= 500u && gDdrIb != 0u && gCmdDb.va && gRsc.va) {
-            ddrRefreshed = true;
-            const uint32_t v = (1u << 30) | (1u << 29) | ((gDdrIb & 0x3fffu) << 14) | (gDdrIb & 0x3fffu);
-            const uint32_t en = (1u << 30) | (1u << 29) | 1u;
-            (void)rpmhVoteBcm("SH1", en);
-            (void)rpmhVoteBcm("SH0", v);
-            (void)rpmhVoteBcm("MC0", v);
-            (void)rpmhVoteBcm("ACV", en);
+        sleepMs(15);
+        if (!__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) {
+            applyDdrIb(0x0080u);
+            continue;
         }
-        if (!__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) continue;
         host_cpu_load_info_data_t cur = {};
         cnt = HOST_CPU_LOAD_INFO_COUNT;
         if (host_statistics(host_priv_self(), HOST_CPU_LOAD_INFO, reinterpret_cast<host_info_t>(&cur), &cnt) != KERN_SUCCESS) {
@@ -527,6 +536,7 @@ static void dadaCpuThread(void *param, wait_result_t) {
         const uint32_t busyCoresX10 = static_cast<uint32_t>((dBusy * 80ULL) / dTot);
         __atomic_store_n(&gLastBusyPct, busyPct, __ATOMIC_RELAXED);
         const bool touchBoost = nowUs() < __atomic_load_n(&gInputBoostUntilUs, __ATOMIC_ACQUIRE);
+        const bool launchBoost = nowUs() < __atomic_load_n(&gLaunchBoostUntilUs, __ATOMIC_ACQUIRE);
 
         // Per-cluster high-performance smartphone thermal ceiling (SM8750 Oryon):
         //  - < 103C: step up 1 OPP / 50 ms (fast recovery to full 3532 / 4320 MHz)
@@ -572,53 +582,74 @@ static void dadaCpuThread(void *param, wait_result_t) {
         if (battCapState == 0u && battCc >= 4600) battCapState = 1u;
         else if (battCapState == 1u && battCc < 4400) battCapState = 0u;
 
-        // Decoupled demand with asymmetric down-hysteresis:
-        //  - Multi-core (>1.8 cores busy): full OPP (3532 / 4320 MHz) + 300 ms hold
-        //    to prevent barrier/sync valleys from chopping medium cluster to 2400 MHz.
-        //  - 1-2 cores busy (>=0.4 core): P-core 4320M, M-cluster 2745M + 250 ms hold
-        //    to prevent 100 Hz tick quantization dips during single-core subtests.
-        //  - Touch boost: snappy UI 1996M / 3513M
-        //  - Idle (after hold expires): 600M / 1017M + PSCI C4 retention
+        // Smooth 5-tier smartphone governor + dynamic LPDDR5X BCM scaling:
+        //  - Multi-core (>1.8 cores busy): full OPP (3532 / 4320 MHz) + 300 ms hold + peak DDR (0x3fff)
+        //  - Single-core heavy (>=0.85 core): 2361 / 4320 MHz + 200 ms hold + peak DDR (0x3fff)
+        //  - Touch boost: 1555 / 2361 MHz (snappy UI without 3.5-4.3 GHz voltage cliff)
+        //  - Light foreground (0.35..0.85 core, QQ/Safari/chat): 1209 / 1728 MHz + low-power DDR (0x200)
+        //  - Idle (<0.35 core): 600 / 1017 MHz + PSCI C4 retention + low-power DDR (0x100)
         const uint32_t gpuBusy = (&dada_gpu_busy_permille)
             ? __atomic_load_n(&dada_gpu_busy_permille, __ATOMIC_ACQUIRE) : 0u;
-        if (gpuBusy >= 200u && battCapState == 0u) {
-            gpuHoldTicks = 12u; // 300 ms hold while GPU is actively working (>=20% busy) and battery <46C
+        if (gpuBusy >= 350u && battCapState == 0u) {
+            gpuHoldTicks = 12u; // 300 ms hold while GPU is under sustained load (>=35% busy)
         }
         uint32_t wantKhz0 = 600000u;
         uint32_t wantKhz1 = 1017000u;
         if (busyCoresX10 > 18u) {
-            mcHoldTicks = 12u; // 300 ms hold at 25 ms tick
-            scHoldTicks = 10u; // 250 ms hold
+            mcHoldTicks = 16u; // 240 ms hold at 15 ms tick
+            scHoldTicks = 8u;
+            ddrHighHoldTicks = 40u; // 600 ms peak DDR hold
+        } else if (busyCoresX10 >= 9u) {
+            scHoldTicks = 6u;  // 90 ms hold (fast ms-level decay once burst finishes)
+            ddrHighHoldTicks = 30u;
         } else if (busyCoresX10 >= 4u) {
-            scHoldTicks = 10u;
+            lightHoldTicks = 4u; // 60 ms light-load hold
         }
+        if (launchBoost) {
+            ddrHighHoldTicks = 16u; // 240 ms peak DDR for instant App cold-start
+        }
+        if (gpuBusy >= 350u) {
+            ddrHighHoldTicks = 40u;
+        }
+
         if (mcHoldTicks > 0u) {
             --mcHoldTicks;
             wantKhz0 = 3600000u;
             wantKhz1 = 4400000u;
-        } else if (scHoldTicks > 0u) {
-            --scHoldTicks;
+        } else if (launchBoost) {
+            // Apple-style Race-to-Idle launch pulse: max P-core 4.32 GHz + 2.75 GHz M-cluster for 160 ms,
+            // then drops back to light/idle OPP on the very next 15 ms tick.
             wantKhz0 = 2745000u;
             wantKhz1 = 4400000u;
+        } else if (scHoldTicks > 0u) {
+            --scHoldTicks;
+            wantKhz0 = 2361000u;
+            wantKhz1 = 4400000u;
         } else if (gpuHoldTicks > 0u) {
-            // Thermal-aware GPU-active CPU floor:
-            //  - >=85% GPU busy (shader-saturated): 1209/1728 MHz saves ~1-2W CPU heat for GPU 1100 MHz headroom
-            //  - 20-84% GPU busy (ping-pong submit bursts): 1996/2745 MHz keeps Metal submit latency low
-            if (gpuBusy >= 850u) {
-                wantKhz0 = 1209000u;
-                wantKhz1 = 1728000u;
-            } else {
-                wantKhz0 = 1996000u;
-                wantKhz1 = 2745000u;
-            }
-        } else if (touchBoost) {
             wantKhz0 = 1996000u;
-            wantKhz1 = 3513000u;
+            wantKhz1 = 2745000u;
+        } else if (touchBoost) {
+            wantKhz0 = 1555000u;
+            wantKhz1 = 2361000u;
+        } else if (lightHoldTicks > 0u) {
+            --lightHoldTicks;
+            wantKhz0 = 1209000u;
+            wantKhz1 = 1728000u;
         } else {
             wantKhz0 = 600000u;
             wantKhz1 = 1017000u;
         }
         if (gpuHoldTicks > 0u) --gpuHoldTicks;
+
+        // Dynamic DDR/LLCC BCM scaling (saves ~1.5-2W at desktop/QQ/Safari while keeping 0x3fff for benchmarks).
+        if (ddrHighHoldTicks > 0u) {
+            --ddrHighHoldTicks;
+            applyDdrIb(gDdrIb);
+        } else if (touchBoost || lightHoldTicks > 0u || gpuBusy >= 100u) {
+            applyDdrIb(0x0200u);
+        } else {
+            applyDdrIb(0x0100u);
+        }
 
         if (battCapState == 2u) {
             if (wantKhz0 > 2361000u) wantKhz0 = 2361000u;
@@ -666,7 +697,13 @@ extern "C" void sheng_cpufreq_probe(void) {
 }
 
 extern "C" void dada_cpu_input_boost(void) {
-    __atomic_store_n(&gInputBoostUntilUs, nowUs() + 300000ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&gInputBoostUntilUs, nowUs() + 180000ULL, __ATOMIC_RELEASE);
+}
+
+extern "C" void dada_cpu_launch_boost(uint32_t ms) {
+    if (ms < 50u) ms = 50u;
+    if (ms > 300u) ms = 300u;
+    __atomic_store_n(&gLaunchBoostUntilUs, nowUs() + static_cast<uint64_t>(ms) * 1000ULL, __ATOMIC_RELEASE);
 }
 
 extern "C" void fuxi_cpufreq_display_power(bool on) {
