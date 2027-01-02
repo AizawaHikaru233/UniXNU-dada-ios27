@@ -2,38 +2,32 @@
 
 ## Responsibility
 
-Maintain SM8550 UFS transport and sheng persistent storage.
+Maintain the SM8750 UFS transport and persistent root storage driver snapshot in
+this device repository.
 
 ## Required reading
 
-1. Read this repository's README and [component documentation](https://unixnu.com/drivers/sheng-ufs).
-2. Read the [component catalog](https://unixnu.com/reference/components) and selected SoC and OS profiles in UniXNU.
-3. Read the relevant implementation and its build entry point before editing.
-4. For ports, read the [porting overview](https://unixnu.com/porting/), [repository specification](https://unixnu.com/porting/device-repository), and [device-tree specification](https://unixnu.com/porting/device-tree).
-5. For kernel work, read XNU sources, the selected patch series, and [patch reference](https://unixnu.com/xnu/patch-reference).
-6. For image assembly, read [prelink](https://unixnu.com/concepts/prelink), [payload](https://unixnu.com/concepts/payload), and [UEFI firmware](https://unixnu.com/porting/uefi-firmware) pages on the UniXNU site.
-7. For migration, read the [migration guide](https://unixnu.com/porting/migration).
+1. Read `README.md`, the repository root `AGENTS.md`, and `porting.toml`.
+2. Read `NativeUfs.cpp`, `RootCommands.h`, and the layout header for the interface being changed.
+3. Read the [UFS porting guide](https://unixnu.com/porting/ufs), [component catalog](https://unixnu.com/reference/components), and [porting record guide](https://unixnu.com/porting/records).
+4. For root binding and image inputs, read [`package/SourceStorage.cpp`](../../package/SourceStorage.cpp) and the `scripts/prepare-fuxi-*.py` scripts.
 
-## Component selection
+## Rules
 
-Search the catalog and existing implementations before adding a capability.
-Select dependencies by interface, hardware scope, OS ABI, and board inputs.
-Keep shared controller operations in their component or SoC repository.
-Keep device configuration in the device repository.
-
-Use `ShengUfs` for the repository, catalog ID, checkout, and build references.
-Preserve source filenames, runtime classes, bundle names, exported symbols, and
-protocol identifiers recorded in the catalog.
+- Keep board policy in this repository and reusable transport behavior compatible with the upstream `ShengUfs` interface.
+- Preserve runtime identifiers, root layout formats, and verified root ABI expectations used by `package/SourceStorage.cpp`.
+- Keep EFS/NV and vendor firmware inputs out of Git. Use the documented firmware staging locations.
+- Keep hot I/O paths free of diagnostic logging. Use the existing diagnostic helpers.
+- Report build commands, results, source revisions, and hardware observations separately.
 
 ## Build and verification
 
-Run `build-arm-driver.py ShengUfs` from the resolved build tree after kernel preparation.
-Read [building](https://unixnu.com/building) and [bring-up](https://unixnu.com/porting/bring-up).
-Run applicable existing checks and report the commands, results, source
-revisions, and required inputs. Report hardware observations separately from
-build results, with the device and OS profile.
+- The kernel build invokes `build-arm-driver.py ShengUfs` for the `ShengUfs` component and produces `build/sheng-ufs/libShengUfs.a`.
+- Run the affected kernel build and root or storage checks before reporting results.
+- Update `porting.toml` findings or evidence when code changes affect a recorded area. Do not promote completion levels without commit-pinned public logs.
 
 ## Documentation
 
-Maintain this README and the relevant English and Chinese pages in UniXNU.
-Use concise language describing current interfaces and behavior.
+Keep `README.md` and this guide current with the interfaces and board integration.
+Follow the root documentation rules and update related `porting.toml` areas with
+code changes.

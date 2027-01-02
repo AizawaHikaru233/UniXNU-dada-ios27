@@ -1,15 +1,27 @@
 # DadaRemote (`dada-remoted`)
 
-On-device `K90M` v1 remote-control daemon (`127.0.0.1:29090` over native USB `usbmux`) for Xiaomi 15 (`dada`) running iOS 27.
+On-device `K90M` v1 remote-control daemon for Xiaomi 15 (`dada`) on iOS 27.
+It listens on `127.0.0.1:29090` and is reached over native USB through
+`usbmuxd`.
 
-## Capabilities
-- **Live Screen Mirror (`opScreenshot 0x0003`)**: reads the live displayed multi-layer scanout surface directly via kernel sysctl `hw.unixnu_fb_snapshot` (`NativeLegacyDisplay::copyBgraLocked` with `SnapshotPin` tear-free sync), downsampled 2x to `600x1335` BGRA + `zlib` compression.
-- **HID Touch & Hardware Buttons (`opExec 0x0002`)**: in-process `IOHIDEventSystemClient` digitizer tap/swipe/drag/hold and Home/Power/Volume button injection.
-- **Root Command Console (`opExec 0x0002`)**: runs `/bin/sh` when present, or built-in root utilities (`ls`, `cat`, `stat`, `mkdir`, `rm`, `id`, `uname`, `reboot`, `exec`) on stock iOS rootfs.
-- **File Transfer (`opPush 0x0004` / `opPull 0x0005`)**: CRC32-verified root file push/pull over USB.
-- **One-Click Reboot to Fastboot (`opReturnLoader 0x0007`)**: triggers `hw.unixnu_reboot_bootloader=1` (PMK8550 SDAM48 fastboot reboot).
+## Operations
 
-## Build (iOS 27 `arm64e`, 4 KiB pages)
+| Operation | Code | Behavior |
+| --- | --- | --- |
+| `opInfo` | `0x0001` | Returns board metadata for `dada`. |
+| `opExec` | `0x0002` | Sends in-process HID touch and button events, runs `/bin/sh`, or executes built-in root commands on the stock root filesystem. |
+| `opScreenshot` | `0x0003` | Captures the live displayed scanout through `hw.unixnu_fb_snapshot`, the displayed `IOMobileFramebuffer` surface, or `CARenderServerRenderDisplay`, and returns BGRA with optional zlib compression. |
+| `opPush` | `0x0004` | Writes a root file with CRC32 verification. |
+| `opPull` | `0x0005` | Reads a root file with CRC32 verification. |
+| `opReturnLoader` | `0x0007` | Reboots the device into fastboot through `hw.unixnu_reboot_bootloader`. |
+
+The built-in command set includes `ls`, `cat`, `stat`, `mkdir`, `rm`, `id`,
+`uname`, `reboot`, and `exec` for systems without `/bin/sh`.
+
+## Build
+
+Build from the repository root with the iOS SDK and a 4 KiB page segment
+alignment:
 
 ```sh
 IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -21,3 +33,14 @@ xcrun clang++ -target arm64e-apple-ios26.0 -isysroot "$IOS_SDK" \
 codesign --force --sign - --identifier org.unixnu.dada-remoted \
   --entitlements tools/dadaremote/entitlements.plist --pagesize 4096 dada-remoted
 ```
+
+## Source
+
+- [`dada_remoted.mm`](dada_remoted.mm) contains the protocol handlers and system interfaces.
+- [`entitlements.plist`](entitlements.plist) lists the required iOS entitlements.
+- The kernel side exposes `hw.unixnu_fb_snapshot` and `hw.unixnu_reboot_bootloader` in the board package.
+
+## References
+
+- [Repository overview](../../README.md)
+- [Porting record](../../porting.toml)

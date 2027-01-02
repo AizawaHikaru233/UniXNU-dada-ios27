@@ -2,38 +2,30 @@
 
 ## Responsibility
 
-Maintain ARM SMMU translation with 4 KiB pages.
+Maintain the vendored ARM SMMU 4 KiB translation kit used by the SM8750 board
+paths in this device repository.
 
 ## Required reading
 
-1. Read this repository's README and [component documentation](https://unixnu.com/reference/components).
-2. Read the [component catalog](https://unixnu.com/reference/components) and selected SoC and OS profiles in UniXNU.
-3. Read the relevant implementation and its build entry point before editing.
-4. For ports, read the [porting overview](https://unixnu.com/porting/), [repository specification](https://unixnu.com/porting/device-repository), and [device-tree specification](https://unixnu.com/porting/device-tree).
-5. For kernel work, read XNU sources, the selected patch series, and [patch reference](https://unixnu.com/xnu/patch-reference).
-6. For image assembly, read [prelink](https://unixnu.com/concepts/prelink), [payload](https://unixnu.com/concepts/payload), and [UEFI firmware](https://unixnu.com/porting/uefi-firmware) pages on the UniXNU site.
-7. For migration, read the [migration guide](https://unixnu.com/porting/migration).
+1. Read `README.md`, the repository root `AGENTS.md`, and `porting.toml`.
+2. Read `ArmSmmu4K.h` and the stream, context, or live translation header for the area being changed.
+3. Read the [component catalog](https://unixnu.com/reference/components) and [porting record guide](https://unixnu.com/porting/records).
+4. For GPU changes, read [`drivers/TurnipAdreno830/kernel/ArmSmmu4K/ArmSmmu4KPaged.c`](../../drivers/TurnipAdreno830/kernel/ArmSmmu4K/ArmSmmu4KPaged.c) and [`scripts/build-dada-turnip830.py`](../../scripts/build-dada-turnip830.py).
 
-## Component selection
+## Rules
 
-Search the catalog and existing implementations before adding a capability.
-Select dependencies by interface, hardware scope, OS ABI, and board inputs.
-Keep shared controller operations in their component or SoC repository.
-Keep device configuration in the device repository.
-
-Use `ArmSmmu4K` for the repository, catalog ID, checkout, and build references.
-Preserve source filenames, runtime classes, bundle names, exported symbols, and
-protocol identifiers recorded in the catalog.
+- Preserve the Adreno 830 `LiveArena` ABI consumed by the board GPU driver.
+- Keep stream ownership and SMMU context setup explicit. Shared controller behavior belongs in this kit; board policy stays in the consuming driver.
+- Keep the 4 KiB page contract and descriptor audit invariants intact.
+- Report build commands, results, source revisions, and hardware observations separately.
 
 ## Build and verification
 
-Run the build command of the consuming component in the resolved build tree.
-Read [building](https://unixnu.com/building) and [bring-up](https://unixnu.com/porting/bring-up).
-Run applicable existing checks and report the commands, results, source
-revisions, and required inputs. Report hardware observations separately from
-build results, with the device and OS profile.
+- The kit has no standalone build target; build the GPU or storage consumer from the resolved `UniXNU` tree with `./unixnu build kernel`.
+- Run the affected consumer checks and SMMU audits before reporting results.
+- Update `porting.toml` findings or evidence when code changes affect a recorded area.
 
 ## Documentation
 
-Maintain this README and the relevant English and Chinese pages in UniXNU.
-Use concise language describing current interfaces and behavior.
+Keep `README.md` and this guide current with the board interfaces and the vendored
+snapshot limits.
