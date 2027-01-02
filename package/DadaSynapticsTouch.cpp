@@ -32,6 +32,7 @@ volatile uint32_t native_touch_irq_stats[4];
 void sm8750_gpu_input_boost(void) __attribute__((weak_import));
 void dada_cpu_input_boost(void) __attribute__((weak_import));
 void dada_cpu_launch_boost(uint32_t ms) __attribute__((weak_import));
+bool dada_rpmh_vrm_enable(const char *name, uint32_t mv, uint32_t mode) __attribute__((weak_import));
 void dada_touch_display_power(bool on);
 }
 
@@ -170,6 +171,14 @@ void ldoOn(const char *name, uint32_t mv) {
 }
 
 void suppliesOn() {
+    if (&dada_rpmh_vrm_enable) {
+        const bool ok12 = dada_rpmh_vrm_enable("ldob12", 1800, kVrmModeLdoHpm);
+        const bool ok16 = dada_rpmh_vrm_enable("ldob16", 3000, kVrmModeLdoHpm);
+        if (ok12 && ok16) {
+            printf("[dada-touch] ldob12/ldob16 enabled via shared RPMh lock\n");
+            return;
+        }
+    }
     uint32_t id = rd(gRsc.va);
     if (((id >> 16) & 0xff) >= 3) {
         gTcs = { 0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c, 24 };
@@ -685,8 +694,6 @@ done:
 }
 
 bool pollOnce(bool *outBad = nullptr) {
-    // Hardware ATTN/INT pin (GPIO 162, active-low): skip SPI transaction when idle (high) to save power.
-    if (gpioGet(kPinInt)) return false;
     uint8_t code = 0;
     uint32_t len = 0;
     if (!tcmRead(&code, &len)) {
@@ -786,7 +793,6 @@ void touchThread(void *, wait_result_t) {
 
     uint64_t nextLog = cntpct() + gCntFrq * 30ULL;
     uint64_t lastActive = cntpct();
-    uint64_t intStuckSince = 0ULL;
     uint32_t consecBad = 0u;
     bool wasTouching = false;
     bool wasDisplayOn = true;
@@ -808,7 +814,6 @@ void touchThread(void *, wait_result_t) {
             wasDisplayOn = true;
             lastActive = cntpct();
             consecBad = 0u;
-            intStuckSince = 0ULL;
             if (__atomic_exchange_n(&gNeedResetOnWake, 0u, __ATOMIC_ACQ_REL) != 0u) {
                 printf("[dada-touch] wake recovery: re-initializing S3910P\n");
                 (void)bringUp();
@@ -823,22 +828,13 @@ void touchThread(void *, wait_result_t) {
         const uint64_t now = cntpct();
         if (hadActivity) {
             consecBad = 0u;
-            intStuckSince = 0ULL;
         } else if (hadBad) {
             ++consecBad;
         }
-        // Watchdog: if SPI repeatedly fails or INT stays stuck low >600ms without valid packets, auto-reset S3910P.
-        if (!hadActivity && !gpioGet(kPinInt)) {
-            if (intStuckSince == 0ULL) intStuckSince = now;
-        } else {
-            intStuckSince = 0ULL;
-        }
-        const bool intStuck = (intStuckSince != 0ULL) && ((now - intStuckSince) >= (gCntFrq * 6ULL) / 10ULL);
-        if (consecBad >= 10u || intStuck) {
-            printf("[dada-touch] watchdog recovery (bad=%u intStuck=%u): re-running bringUp\n",
-                   consecBad, intStuck ? 1u : 0u);
+        // Watchdog: if SPI repeatedly fails (10 consecutive bad reads), auto-reset S3910P.
+        if (consecBad >= 10u) {
+            printf("[dada-touch] watchdog recovery (bad=%u): re-running bringUp\n", consecBad);
             consecBad = 0u;
-            intStuckSince = 0ULL;
             if (wasTouching || native_touch_contacts != 0u) {
                 uint8_t empty[1] = {0};
                 publishContacts(empty, 0);

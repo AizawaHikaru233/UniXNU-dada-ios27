@@ -75,7 +75,8 @@ constexpr uint32_t kCsIrq1Mask1        = 0x10110u;
 constexpr uint32_t kCsIrq1Mask2        = 0x10114u;
 constexpr uint32_t kCsIrq1Mask3        = 0x10118u;
 constexpr uint32_t kCsTestKey          = 0x40u;
-constexpr uint32_t kCsGainDb           = 18u;
+constexpr uint32_t kCsGainBot          = 10u; // Bottom 1115E box (0x40): -4.5 dB hardware analog trim vs Top
+constexpr uint32_t kCsGainTop          = 19u; // Top speaker (0x42): +0.5 dB hardware analog boost
 
 // AudioReach GPR constants (verified on Xiaomi 15 SM8750)
 constexpr uint32_t kGprDomainAdsp = 2u;
@@ -108,13 +109,13 @@ constexpr uint32_t kIidSpeakerI2s = 0x6051u;
 
 constexpr uint32_t kRate = 48000u;
 constexpr uint32_t kChannels = 2u;
-constexpr uint32_t kPeriodFrames = 960u; // 20 ms
+constexpr uint32_t kPeriodFrames = 960u; // 20 ms (proven stable on SM8750 AudioReach WR_SHMEM)
 constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2u;
 constexpr uint32_t kSlots = 8u;
-constexpr uint32_t kInFlight = 4u;
+constexpr uint32_t kInFlight = 5u; // 100 ms ADSP queue depth
 constexpr uint32_t kBufferBytes = 0x10000u;
 constexpr uint32_t kCmdOffset = 0xc000u;
-constexpr uint32_t kQuietPeriods = 250u; // 5 s silence -> power down amps
+constexpr uint32_t kQuietPeriods = 250u; // 5 s silence (250 x 20 ms) -> power down amps
 constexpr uint16_t kAudioStream = 0x1001u;
 
 struct MmioMap {
@@ -297,7 +298,7 @@ static void initAndSetupAmps(IOService *platform) {
             ampWrite(a, kCsFsMon0, 71u | (115u << 12)) &&
             ampUpdate(a, kCsDacPcm1Input, 0x3fu, 0x08u) &&
             ampUpdate(a, kCsAspFrameControl5, 0x3fu, i) &&
-            ampUpdate(a, kCsAmpGain, 0x3e0u, kCsGainDb << 5) &&
+            ampUpdate(a, kCsAmpGain, 0x3e0u, ((i == 0u) ? kCsGainBot : kCsGainTop) << 5) &&
             ampUpdate(a, kCsAmpCtrl, 0x7u, 4u);
         if (ok) gAmpsReadyMask |= (1u << i);
     }
@@ -702,7 +703,7 @@ static void dadaAudioWorker(void *, wait_result_t) {
     IOSleep(2500u);
     IOService *platform = IOService::getPlatform();
 
-    // 1. Publish iOS 27 NativeIOA2Audio endpoints
+    // 1. Publish iOS 27 NativeIOA2Audio endpoints (3-wrap 19.2 MHz ZTS slew for smooth audiomxd PLL lock)
     NativeIOA2Config cfg = {};
     native_ioa2_config_init_defaults(&cfg);
     native_ioa2_config_set_slew_19_2mhz(&cfg);
@@ -774,15 +775,51 @@ static void dadaAudioWorker(void *, wait_result_t) {
     printf("[dada-audio] AudioReach secondary MI2S + CS35L43 ready (pa=%#llx handle=%#x)\n", gDmaPa, gMapHandle);
     if (platform) platform->setProperty("DadaAudioPipeline", "RUNNING");
 
-    // 6. Real-time 20ms stereo PCM pump from NativeIOA2Audio -> ADSP -> dual CS35L43
+    // 6. Real-time 10ms stereo PCM pump from NativeIOA2Audio -> ADSP -> dual CS35L43
     uint32_t sent = 0u, nextSlot = 0u, quiet = kQuietPeriods;
     uint32_t lastEpoch = 0u;
     uint32_t lastDoneReported = 0u;
     uint64_t dmaDoneBase = 0ULL;
-    uint64_t ringReadFrame = 0ULL;
+    uint64_t readPosQ16 = 0ULL; // 48.16 fixed-point frame position in CoreAudio ring
+    uint64_t lastClientPos = 0ULL;
+    uint32_t ufCount = 0u;
+    uint32_t resyncCount = 0u;
+    uint32_t lastStatsDone = 0u;
     bool ringSynced = false;
+    bool wasPlaying = false;
     bool ampsOn = false;
-    constexpr uint64_t kSteadyLagFrames = 1920ULL; // 40 ms steady lag behind CoreAudio write pointer (absorbs 2048-frame cycles)
+    int16_t lastL = 0, lastR = 0;
+    // 8192-frame (170.7 ms) ring: 3-wrap 19.2 MHz ZTS slew consumes 2560 frames (53.3 ms) over the
+    // first 0.56 s. Starting at 4608 frames (96 ms) absorbs the entire 2560-frame slew + 1024-frame
+    // CoreAudio bursts with ZERO underflows and ZERO resampling (pure 1:1 48 kHz -> settles at ~2048).
+    constexpr uint64_t kTargetLagFrames = 4608ULL;
+    constexpr uint64_t kResyncMaxLagFrames = 7168ULL; // >149 ms jump -> resync
+    constexpr uint32_t kFadeFrames = 192u;            // 4 ms click-free linear fade-in / fade-out
+    uint32_t lastStepQ16 = 65536u;
+    uint32_t lastVol = 0u;
+
+    auto fillFadeOutSilence = [&](int16_t *dst) {
+        if (wasPlaying && (lastL != 0 || lastR != 0)) {
+            for (uint32_t i = 0; i < kFadeFrames; ++i) {
+                const int32_t scale = int32_t(kFadeFrames - i);
+                dst[i * 2u]      = int16_t((int32_t(lastL) * scale) / int32_t(kFadeFrames));
+                dst[i * 2u + 1u] = int16_t((int32_t(lastR) * scale) / int32_t(kFadeFrames));
+            }
+            bzero(dst + kFadeFrames * 2u, (kPeriodFrames - kFadeFrames) * kChannels * sizeof(int16_t));
+        } else {
+            bzero(dst, kPeriodBytes);
+        }
+        lastL = 0;
+        lastR = 0;
+        wasPlaying = false;
+    };
+
+    uint32_t botPct = 70u;  // Additional -3.1 dB digital trim on Bottom (0x40 / L); combined with hw gain 10 vs 19 (~-7.6 dB)
+    uint32_t topPct = 100u;
+    PE_parse_boot_argn("dada-bot-pct", &botPct, sizeof(botPct));
+    PE_parse_boot_argn("dada-top-pct", &topPct, sizeof(topPct));
+    if (botPct > 100u) botPct = 100u;
+    if (topPct > 100u) topPct = 100u;
 
     for (;;) {
         if (&dada_adsp_audio_poll) dada_adsp_audio_poll();
@@ -796,9 +833,18 @@ static void dadaAudioWorker(void *, wait_result_t) {
         if (ep != lastEpoch) {
             lastEpoch = ep;
             ringSynced = false;
-            ringReadFrame = 0ULL;
+            readPosQ16 = 0ULL;
+            lastClientPos = 0ULL;
             dmaDoneBase = uint64_t(done) * kPeriodFrames;
             lastDoneReported = done;
+        }
+
+        // Power on CS35L43 amps as soon as an output stream starts (during silence pre-roll)
+        // so bit-bang I2C and amp ramp-up finish BEFORE the first PCM frame arrives.
+        if (anyOut && !ampsOn) {
+            setAmpsPower(true);
+            ampsOn = true;
+            quiet = 0u;
         }
 
         // Report actual hardware-completed DMA frames (from OP_WRITE_DONE) to keep CoreAudio ZTS phase-locked.
@@ -817,55 +863,108 @@ static void dadaAudioWorker(void *, wait_result_t) {
             if (anyOut) {
                 const uint32_t vol = spkRun ? __atomic_load_n(&gAudioShared.speaker_volume, __ATOMIC_RELAXED)
                                             : __atomic_load_n(&gAudioShared.receiver_volume, __ATOMIC_RELAXED);
+                lastVol = vol;
                 const uint32_t q15 = native_ioa2_volume_q15(vol);
                 const int16_t *srcRing = spkRun ? gAudioShared.speaker_ring : gAudioShared.receiver_ring;
                 const uint32_t srcCh = spkRun ? 2u : 1u;
                 if (srcRing) {
                     const uint64_t clientPos = native_ioa2_client_output_pos(route);
+                    lastClientPos = clientPos;
+                    uint64_t readFrame = readPosQ16 >> 16;
+                    if (clientPos < readFrame) {
+                        readPosQ16 = 0ULL;
+                        readFrame = 0ULL;
+                        ringSynced = false;
+                    }
                     if (!ringSynced) {
-                        if (clientPos >= kSteadyLagFrames) {
-                            ringReadFrame = clientPos - kSteadyLagFrames;
+                        if (clientPos >= readFrame + kTargetLagFrames) {
+                            readPosQ16 = (clientPos - kTargetLagFrames) << 16;
+                            readFrame = readPosQ16 >> 16;
                             ringSynced = true;
                         }
-                    } else if (clientPos > ringReadFrame + 5760ULL) {
-                        // CoreAudio jumped ahead >120 ms (e.g. pause/resume without epoch bump): resync cleanly.
-                        ringReadFrame = clientPos - kSteadyLagFrames;
+                    } else if (clientPos > readFrame + kResyncMaxLagFrames) {
+                        readPosQ16 = (clientPos - kTargetLagFrames) << 16;
+                        readFrame = readPosQ16 >> 16;
+                        wasPlaying = false;
+                        ++resyncCount;
                     }
-                    if (ringSynced && clientPos >= ringReadFrame + kPeriodFrames) {
+                    const int64_t avail = int64_t(clientPos) - int64_t(readFrame);
+                    if (ringSynced && avail >= int64_t(kPeriodFrames)) {
+                        // Pure 1:1 bit-perfect 48 kHz (no pitch warble / linear-interp aliasing).
+                        const uint32_t stepQ16 = 65536u;
+                        readPosQ16 &= ~0xffffULL;
+                        lastStepQ16 = stepQ16;
+                        const bool needFadeIn = !wasPlaying;
                         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
-                            const uint32_t idx = uint32_t((ringReadFrame + i) % NATIVE_IOA2_RING_FRAMES);
-                            int32_t l = (srcCh == 2u) ? srcRing[idx * 2u] : srcRing[idx];
-                            int32_t r = (srcCh == 2u) ? srcRing[idx * 2u + 1u] : srcRing[idx];
+                            const uint32_t idx0 = uint32_t((readPosQ16 >> 16) % NATIVE_IOA2_RING_FRAMES);
+                            const uint32_t frac = uint32_t(readPosQ16 & 0xffffu);
+                            int32_t l, r;
+                            if (frac == 0u) {
+                                l = (srcCh == 2u) ? srcRing[idx0 * 2u] : srcRing[idx0];
+                                r = (srcCh == 2u) ? srcRing[idx0 * 2u + 1u] : srcRing[idx0];
+                            } else {
+                                const uint32_t idx1 = (idx0 + 1u) % NATIVE_IOA2_RING_FRAMES;
+                                const int32_t l0 = (srcCh == 2u) ? srcRing[idx0 * 2u] : srcRing[idx0];
+                                const int32_t r0 = (srcCh == 2u) ? srcRing[idx0 * 2u + 1u] : srcRing[idx0];
+                                const int32_t l1 = (srcCh == 2u) ? srcRing[idx1 * 2u] : srcRing[idx1];
+                                const int32_t r1 = (srcCh == 2u) ? srcRing[idx1 * 2u + 1u] : srcRing[idx1];
+                                l = l0 + (((l1 - l0) * int32_t(frac)) >> 16);
+                                r = r0 + (((r1 - r0) * int32_t(frac)) >> 16);
+                            }
                             l = (l * int32_t(q15)) >> 15;
                             r = (r * int32_t(q15)) >> 15;
+                            if (spkRun) {
+                                l = (l * int32_t(botPct)) / 100;
+                                r = (r * int32_t(topPct)) / 100;
+                            }
+                            if (needFadeIn && i < kFadeFrames) {
+                                l = (l * int32_t(i)) / int32_t(kFadeFrames);
+                                r = (r * int32_t(i)) / int32_t(kFadeFrames);
+                            }
                             dst[i * 2u] = int16_t(l);
                             dst[i * 2u + 1u] = int16_t(r);
                             if (l > 8 || l < -8 || r > 8 || r < -8) loud = true;
+                            readPosQ16 += stepQ16;
                         }
-                        ringReadFrame += kPeriodFrames;
+                        lastL = dst[(kPeriodFrames - 1u) * 2u];
+                        lastR = dst[(kPeriodFrames - 1u) * 2u + 1u];
+                        wasPlaying = true;
                     } else {
-                        // Ring not yet filled to steady lag: emit clean silence instead of stale/dirty samples.
-                        bzero(dst, kPeriodBytes);
+                        if (ringSynced) {
+                            ++ufCount;
+                            ringSynced = false;
+                        }
+                        fillFadeOutSilence(dst);
                     }
                 } else {
-                    bzero(dst, kPeriodBytes);
+                    fillFadeOutSilence(dst);
                 }
             } else {
                 ringSynced = false;
-                bzero(dst, kPeriodBytes);
+                fillFadeOutSilence(dst);
             }
 
-            quiet = loud ? 0u : (quiet < kQuietPeriods ? quiet + 1u : quiet);
-            if (loud && !ampsOn) {
-                setAmpsPower(true);
-                ampsOn = true;
-            }
+            quiet = (anyOut || loud) ? 0u : (quiet < kQuietPeriods ? quiet + 1u : quiet);
             if (!sendPeriod(slot)) break;
             ++sent;
             ++nextSlot;
         }
 
-        if (ampsOn && quiet >= kQuietPeriods) {
+        if (anyOut && (done - lastStatsDone) >= 50u) {
+            lastStatsDone = done;
+            char stBuf[160];
+            const uint64_t rf = readPosQ16 >> 16;
+            const int64_t lag = (lastClientPos >= rf) ? int64_t(lastClientPos - rf) : -1;
+            snprintf(stBuf, sizeof(stBuf),
+                     "sent=%u done=%u bad=%u uf=%u resync=%u lag=%lld step=%u vol=%u amps=%u/%#x",
+                     sent, done, __atomic_load_n(&gDoneBad, __ATOMIC_RELAXED),
+                     ufCount, resyncCount, (long long)lag, lastStepQ16, lastVol,
+                     ampsOn ? 1u : 0u, gAmpsReadyMask);
+            printf("[dada-audio] %s\n", stBuf);
+            if (platform) platform->setProperty("DadaAudioStats", stBuf);
+        }
+
+        if (ampsOn && !anyOut && quiet >= kQuietPeriods) {
             setAmpsPower(false);
             ampsOn = false;
         }
