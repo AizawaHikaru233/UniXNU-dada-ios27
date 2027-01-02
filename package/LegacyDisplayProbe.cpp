@@ -334,17 +334,17 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
             if (&qcom_pmic_flash_set_display_power) qcom_pmic_flash_set_display_power(on);
             if (&qcom_dsi_backlight_display_power) {
                 qcom_dsi_backlight_display_power(on);
+            }
+            // Always notify CPU/DDR/GPU/Wi-Fi on display power transitions (do not gate behind !qcom_dsi_backlight).
+            fuxi_cpufreq_display_power(on);
+            // Decouple GPU/Wi-Fi display power transitions off the synchronous IOKit PM workloop
+            // so a slow GPU HFI exchange or Wi-Fi state lock can never stall display PM callbacks.
+            __atomic_store_n(&gDisplayPmAsyncWant, on ? 1u : 0u, __ATOMIC_RELEASE);
+            if (thread_call_t call = __atomic_load_n(&gDisplayPmAsyncCall, __ATOMIC_ACQUIRE)) {
+                thread_call_enter(call);
             } else {
-                fuxi_cpufreq_display_power(on);
-                // Decouple GPU/Wi-Fi display power transitions off the synchronous IOKit PM workloop
-                // so a slow GPU HFI exchange or Wi-Fi state lock can never stall display PM callbacks.
-                __atomic_store_n(&gDisplayPmAsyncWant, on ? 1u : 0u, __ATOMIC_RELEASE);
-                if (thread_call_t call = __atomic_load_n(&gDisplayPmAsyncCall, __ATOMIC_ACQUIRE)) {
-                    thread_call_enter(call);
-                } else {
-                    fuxi_gpu_display_power(on);
-                    fuxi_wifi_display_power(on);
-                }
+                fuxi_gpu_display_power(on);
+                fuxi_wifi_display_power(on);
             }
         }
     }

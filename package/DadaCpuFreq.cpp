@@ -500,9 +500,11 @@ static void dadaCpuThread(void *param, wait_result_t) {
     (void)host_statistics(host_priv_self(), HOST_CPU_LOAD_INFO, reinterpret_cast<host_info_t>(&prev), &cnt);
     uint32_t mcHoldTicks = 0u;
     uint32_t scHoldTicks = 0u;
+    uint32_t scSustainedTicks = 0u;
     uint32_t lightHoldTicks = 0u;
     uint32_t gpuHoldTicks = 0u;
     uint32_t ddrHighHoldTicks = 0u;
+    uint32_t ddrMidHoldTicks = 0u;
     uint32_t thermCapLvl[2] = {
         gDomains >= 1u ? gDom[0].topSustained : 0u,
         gDomains >= 2u ? gDom[1].topSustained : 0u,
@@ -513,6 +515,11 @@ static void dadaCpuThread(void *param, wait_result_t) {
     uint32_t battCapState = 0u; // 0=normal, 1=>=46C cap, 2=>=49C cap
 
     for (;;) {
+        if (!__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) {
+            applyDdrIb(0x0080u);
+            sleepMs(250);
+            continue;
+        }
         sleepMs(15);
         if (!__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) {
             applyDdrIb(0x0080u);
@@ -582,34 +589,46 @@ static void dadaCpuThread(void *param, wait_result_t) {
         if (battCapState == 0u && battCc >= 4600) battCapState = 1u;
         else if (battCapState == 1u && battCc < 4400) battCapState = 0u;
 
-        // Smooth 5-tier smartphone governor + dynamic LPDDR5X BCM scaling:
-        //  - Multi-core (>1.8 cores busy): full OPP (3532 / 4320 MHz) + 300 ms hold + peak DDR (0x3fff)
-        //  - Single-core heavy (>=0.85 core): 2361 / 4320 MHz + 200 ms hold + peak DDR (0x3fff)
-        //  - Touch boost: 1555 / 2361 MHz (snappy UI without 3.5-4.3 GHz voltage cliff)
-        //  - Light foreground (0.35..0.85 core, QQ/Safari/chat): 1209 / 1728 MHz + low-power DDR (0x200)
-        //  - Idle (<0.35 core): 600 / 1017 MHz + PSCI C4 retention + low-power DDR (0x100)
+        // HyperOS 4.0 (OS4.0.4.0.XOCCNXM) SM8750 6+2 SoC scheduling + 5-tier dynamic LPDDR5X/LLCC BCM scaling:
+        //  - Idle (<0.4 core): 537.6 / 844.8 MHz (HyperOS scaling_min_freq) + PSCI C4 + DDR 0x0100
+        //  - Touch boost (100 ms): 960 / 844.8 MHz (HyperOS input_boost/scroll floor: never wakes Prime rail) + DDR 0x0180
+        //  - Light foreground (0.4..0.9 core): 1344 / 1017.6 MHz (HyperOS hispeed / max_low_power_cluster) + DDR 0x0180
+        //  - Launch pulse (160 ms) & Burst SC (>=0.9 core <150 ms): 2745 / 4089 MHz (HyperOS 0x1081/0x11A0 V/f knee cap)
+        //  - Sustained SC (>=0.9 core >=150 ms): 2745 / 4320 MHz (full P-core for Geekbench/compile) + DDR 0x3fff
+        //  - Multi-core (>1.8 cores): 3532 / 4320 MHz + 150 ms fast-decay hold + DDR 0x3fff
+        //  - Moderate GPU (15-40%): 1996 / 2745 MHz + mid DDR 0x0800 (HyperOS bwmon 806/3187 MHz cap); >=40% -> DDR 0x3fff
         const uint32_t gpuBusy = (&dada_gpu_busy_permille)
             ? __atomic_load_n(&dada_gpu_busy_permille, __ATOMIC_ACQUIRE) : 0u;
         if (gpuBusy >= 350u && battCapState == 0u) {
-            gpuHoldTicks = 12u; // 300 ms hold while GPU is under sustained load (>=35% busy)
+            gpuHoldTicks = 8u; // 120 ms hold while GPU is under sustained load (>=35% busy)
         }
-        uint32_t wantKhz0 = 600000u;
-        uint32_t wantKhz1 = 1017000u;
+        uint32_t wantKhz0 = 537600u;
+        uint32_t wantKhz1 = 844800u;
         if (busyCoresX10 > 18u) {
-            mcHoldTicks = 16u; // 240 ms hold at 15 ms tick
-            scHoldTicks = 8u;
-            ddrHighHoldTicks = 40u; // 600 ms peak DDR hold
+            mcHoldTicks = 10u;       // 150 ms fast-decay hold (HyperOS down_rate_limit_us=0 spirit)
+            scHoldTicks = 4u;
+            ddrHighHoldTicks = 20u;  // 300 ms peak DDR hold
         } else if (busyCoresX10 >= 9u) {
-            scHoldTicks = 6u;  // 90 ms hold (fast ms-level decay once burst finishes)
-            ddrHighHoldTicks = 30u;
-        } else if (busyCoresX10 >= 4u) {
-            lightHoldTicks = 4u; // 60 ms light-load hold
+            if (scSustainedTicks < 100u) ++scSustainedTicks;
+            scHoldTicks = 4u;        // 60 ms fast-decay hold
+            if (scSustainedTicks >= 10u) {
+                ddrHighHoldTicks = 16u; // sustained compute -> peak DDR
+            } else {
+                ddrMidHoldTicks = 10u;  // short burst -> mid DDR (806/3187 MHz)
+            }
+        } else {
+            scSustainedTicks = 0u;
+            if (busyCoresX10 >= 4u) {
+                lightHoldTicks = 2u; // 30 ms light-load hold
+            }
         }
         if (launchBoost) {
-            ddrHighHoldTicks = 16u; // 240 ms peak DDR for instant App cold-start
+            ddrHighHoldTicks = 12u; // 180 ms peak DDR for instant App cold-start (HyperOS 0x1081)
         }
-        if (gpuBusy >= 350u) {
-            ddrHighHoldTicks = 40u;
+        if (gpuBusy >= 400u) {
+            ddrHighHoldTicks = 20u;
+        } else if (gpuBusy >= 150u) {
+            ddrMidHoldTicks = 12u;
         }
 
         if (mcHoldTicks > 0u) {
@@ -617,36 +636,39 @@ static void dadaCpuThread(void *param, wait_result_t) {
             wantKhz0 = 3600000u;
             wantKhz1 = 4400000u;
         } else if (launchBoost) {
-            // Apple-style Race-to-Idle launch pulse: max P-core 4.32 GHz + 2.75 GHz M-cluster for 160 ms,
-            // then drops back to light/idle OPP on the very next 15 ms tick.
+            // HyperOS 0x1081/0x1082/0x11A0 V/f energy-knee cap: 2745 / 4089 MHz (avoids 4.32 GHz voltage cliff).
             wantKhz0 = 2745000u;
-            wantKhz1 = 4400000u;
+            wantKhz1 = 4089000u;
         } else if (scHoldTicks > 0u) {
             --scHoldTicks;
             wantKhz0 = 2361000u;
-            wantKhz1 = 4400000u;
+            wantKhz1 = (scSustainedTicks >= 10u) ? 4400000u : 4089000u;
         } else if (gpuHoldTicks > 0u) {
             wantKhz0 = 1996000u;
             wantKhz1 = 2745000u;
-        } else if (touchBoost) {
-            wantKhz0 = 1555000u;
-            wantKhz1 = 2361000u;
         } else if (lightHoldTicks > 0u) {
             --lightHoldTicks;
-            wantKhz0 = 1209000u;
-            wantKhz1 = 1728000u;
+            wantKhz0 = 1344000u;
+            wantKhz1 = 1017600u;
+        } else if (touchBoost) {
+            // HyperOS restrained touch/scroll boost: Gold 960 MHz, Prime stays at idle 844.8 MHz.
+            wantKhz0 = 960000u;
+            wantKhz1 = 844800u;
         } else {
-            wantKhz0 = 600000u;
-            wantKhz1 = 1017000u;
+            wantKhz0 = 537600u;
+            wantKhz1 = 844800u;
         }
         if (gpuHoldTicks > 0u) --gpuHoldTicks;
 
-        // Dynamic DDR/LLCC BCM scaling (saves ~1.5-2W at desktop/QQ/Safari while keeping 0x3fff for benchmarks).
+        // 5-tier Dynamic DDR/LLCC BCM scaling (HyperOS 350 / 806 / 1211 MHz LLCC tiers):
         if (ddrHighHoldTicks > 0u) {
             --ddrHighHoldTicks;
             applyDdrIb(gDdrIb);
-        } else if (touchBoost || lightHoldTicks > 0u || gpuBusy >= 100u) {
-            applyDdrIb(0x0200u);
+        } else if (ddrMidHoldTicks > 0u) {
+            --ddrMidHoldTicks;
+            applyDdrIb(0x0800u);
+        } else if (touchBoost || lightHoldTicks > 0u || gpuBusy >= 80u) {
+            applyDdrIb(0x0180u);
         } else {
             applyDdrIb(0x0100u);
         }
@@ -697,7 +719,8 @@ extern "C" void sheng_cpufreq_probe(void) {
 }
 
 extern "C" void dada_cpu_input_boost(void) {
-    __atomic_store_n(&gInputBoostUntilUs, nowUs() + 180000ULL, __ATOMIC_RELEASE);
+    // HyperOS walt/input_boost_ms = 100 ms
+    __atomic_store_n(&gInputBoostUntilUs, nowUs() + 100000ULL, __ATOMIC_RELEASE);
 }
 
 extern "C" void dada_cpu_launch_boost(uint32_t ms) {

@@ -547,6 +547,11 @@ static void setPanelPowerLocked(DadaDpu12Ctx *c, bool on) {
         const int32_t rcBl = sendDbvLocked(c, 0u, /*keepQuietAfter=*/true);
         const uint8_t dcsOff = 0x28u;
         const int32_t rcOff = sendDsi0DcsLocked(c, &dcsOff, 1u, /*lowPower=*/false, /*keepQuietAfter=*/true);
+        if (c->irqAttached) {
+            wr32(c->mdp, kIntf1TearIntrEn, 0u);
+            wr32(c->mdp, kIntf1TearIntrClear, kTearRdPtrBit);
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
         c->panelOff = true;
         IOSleep(20);
         printf("[dada-bl] panel OFF rcBl=%d rcOff=%d savedDbv=%u\n", rcBl, rcOff, c->savedDbv);
@@ -576,6 +581,13 @@ static void setPanelPowerLocked(DadaDpu12Ctx *c, bool on) {
         }
         if (rcOn == 0) {
             c->panelOff = false;
+            if (c->irqAttached && !__atomic_load_n(&c->irqStormed, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&c->vblankArmedWanted, __ATOMIC_ACQUIRE)) {
+                wr32(c->mdp, kIntf1TearIntrClear, kTearRdPtrBit);
+                __asm__ volatile("dsb sy" ::: "memory");
+                wr32(c->mdp, kIntf1TearIntrEn, kTearRdPtrBit);
+                __asm__ volatile("dsb sy" ::: "memory");
+            }
         }
         printf("[dada-bl] panel ON rcOn=%d rcBl=%d dbv=%u demand=%u\n",
                rcOn, rcBl, targetDbv, c->demand ? 1u : 0u);
