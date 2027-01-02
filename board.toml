@@ -230,7 +230,8 @@ model = "V57AP"
 "ui-pip" = 1
 
 [adt.product.bytes]
-"display-corner-radius" = "1800000001000000"
+# Xiaomi 15 (dada) physical OLED corner radius: 134.00 px @3x (HyperOS DevicesAndroidOverlay) = 44.67 pt (~45 pt = 0x2d), continuous=1.
+"display-corner-radius" = "2d00000001000000"
 
 [adt.defaults.u32]
 vmm-present = 1

@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6994,6 +6994,81 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6994,6 +6994,86 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
  		imgp->ip_envc++;
  	}
@@ -29,7 +29,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		const char *inject_path = NULL;
 +		const char *alt_env = NULL;
 +		const char *alt_path = NULL;
-+		if (strcmp(base, "xpcproxy") == 0 || strcmp(base, "usbmuxd") == 0 || strcmp(base, "symptomsd") == 0) {
++		if (strcmp(base, "SpringBoard") == 0) {
++			inject_path = "/usr/lib/libdada_fullscreen.dylib";
++			inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libdada_fullscreen.dylib";
++			alt_path = "/private/var/ngpu/lib/libdada_fullscreen.dylib";
++			alt_env = "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libdada_fullscreen.dylib";
++		} else if (strcmp(base, "xpcproxy") == 0 || strcmp(base, "usbmuxd") == 0 || strcmp(base, "symptomsd") == 0) {
 +			inject_path = "/usr/lib/libunixnu_anisetted_launcher.dylib";
 +			inject_env = "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_anisetted_launcher.dylib";
 +			alt_path = "/private/var/ngpu/lib/libunixnu_anisetted_launcher.dylib";
@@ -86,7 +91,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 diff --git a/security/mac_base.c b/security/mac_base.c
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1560,6 +1560,43 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+@@ -1560,6 +1560,44 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
   *                !0                      Not success
   *
   */
@@ -100,6 +105,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +dada_amfi_allow_auth_dyld_insert(proc_t p)
 +{
 +	static const char *const kAllowNames[] = {
++		"SpringBoard",
 +		"xpcproxy", "usbmuxd", "symptomsd",
 +		"mobileactivationd", "akd", "accountsd", "appleaccountd", "Preferences",
 +		"Family", "Setup", "PurpleBuddy", "ind", "familycircled",
