@@ -24,6 +24,7 @@ void thread_deallocate(thread_t thread);
 int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
 int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 bool dada_usb_is_plugged(void) __attribute__((weak_import));
 void dada_adsp_charger_probe(void);
 void dada_adsp_audio_set_callbacks(void (*on_state)(int up), void (*on_rx)(const uint8_t *data, uint32_t len));
@@ -1373,12 +1374,17 @@ static void adspChargerThread(void *, wait_result_t) {
             gNotifyPending = false;
             lastPollMs = now;
             pollAndApplyMca(round++);
-            // Fast 3s poll while unplugged or waiting for 9V; quiet 60s heartbeat once settled.
-            const bool fast = (gMca.appliedIcl == 0u) ||
-                              (gMca.usbRealType >= 5u && gMca.busVoltUv < 7500000u && gMca.req9vTries < 3u);
-            nextPollMs = nowMs() + (fast ? 3000ULL : 60000ULL);
+            // Fast 3s poll while screen-on unplugged or waiting for 9V; quiet 30s/60s heartbeat while screen-off/settled.
+            const bool panelOff = (&native_legacy_panel_off) &&
+                                  (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+            const bool need9v = (gMca.usbRealType >= 5u && gMca.usbRealType <= 12u &&
+                                 gMca.busVoltUv < 7500000u && gMca.req9vTries < 3u);
+            const bool fast = need9v || (!panelOff && gMca.appliedIcl == 0u);
+            nextPollMs = nowMs() + (fast ? 3000ULL : (panelOff ? 30000ULL : 60000ULL));
         }
-        IOSleep(50);
+        const bool panelOffSleep = (&native_legacy_panel_off) &&
+                                   (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        IOSleep(panelOffSleep ? 200 : 50);
     }
 }
 

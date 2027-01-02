@@ -59,6 +59,7 @@ extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void fuxi_wifi_display_power(bool on);
 extern "C" void dada_touch_display_power(bool on) __attribute__((weak_import));
+extern "C" volatile uint32_t pagani_screen_state __attribute__((weak_import));
 extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
 extern "C" void dada_usb_probe(void);
@@ -330,6 +331,7 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
         if (status == kIOReturnSuccess) {
             const bool on = (ordinal != 0);
             __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
+            if (&pagani_screen_state) __atomic_store_n(&pagani_screen_state, on ? 0u : 1u, __ATOMIC_RELEASE);
             if (&dada_touch_display_power) dada_touch_display_power(on);
             if (&qcom_pmic_flash_set_display_power) qcom_pmic_flash_set_display_power(on);
             if (&qcom_dsi_backlight_display_power) {

@@ -788,6 +788,7 @@ static void dadaAudioWorker(void *, wait_result_t) {
     bool ringSynced = false;
     bool wasPlaying = false;
     bool ampsOn = false;
+    bool adspIdle = false;
     int16_t lastL = 0, lastR = 0;
     // 8192-frame (170.7 ms) ring: 3-wrap 19.2 MHz ZTS slew consumes 2560 frames (53.3 ms) over the
     // first 0.56 s. Starting at 4608 frames (96 ms) absorbs the entire 2560-frame slew + 1024-frame
@@ -835,6 +836,22 @@ static void dadaAudioWorker(void *, wait_result_t) {
             ringSynced = false;
             readPosQ16 = 0ULL;
             lastClientPos = 0ULL;
+            dmaDoneBase = uint64_t(done) * kPeriodFrames;
+            lastDoneReported = done;
+        }
+
+        // Idle power save: once no audio is active and amps have powered down after 5 s of silence,
+        // stop hammering ADSP with 50 Hz dummy OP_WRITE packets so ADSP/GLINK/SMMU can sleep cleanly.
+        if (!anyOut && !ampsOn && quiet >= kQuietPeriods) {
+            adspIdle = true;
+            ringSynced = false;
+            wasPlaying = false;
+            IOSleep(100);
+            continue;
+        }
+        if (adspIdle) {
+            adspIdle = false;
+            sent = done;
             dmaDoneBase = uint64_t(done) * kPeriodFrames;
             lastDoneReported = done;
         }
