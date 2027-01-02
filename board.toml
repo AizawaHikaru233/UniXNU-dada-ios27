@@ -35,6 +35,7 @@ include = [
   "GopFramebuffer",
   "AppleKeyStoreState",
   "AdrenoPM4",
+  "NativeIOA2Audio",
 ]
 
 [kernel]
@@ -56,11 +57,14 @@ archives = [
   "device:scripts/build-dada-usb-27.py",
   "device:scripts/build-dada-baseband-27.py",
   "device:scripts/build-dada-video-27.py",
+  "build-native-ioa2-audio.py --abi ios27-24A446-v57ap",
+  "device:scripts/build-dada-audio-27.py",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 
 [kernel.embedded_components]
 SoftwareAES = "device:scripts/build-dada-legacy-display-27.py"
+NativeIOA2Audio = "build-native-ioa2-audio.py --abi ios27-24A446-v57ap"
 
 [kernel.prelink]
 kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"

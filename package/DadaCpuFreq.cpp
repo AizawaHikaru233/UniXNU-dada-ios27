@@ -706,6 +706,18 @@ extern "C" void dada_cpu_launch_boost(uint32_t ms) {
     __atomic_store_n(&gLaunchBoostUntilUs, nowUs() + static_cast<uint64_t>(ms) * 1000ULL, __ATOMIC_RELEASE);
 }
 
+extern "C" bool dada_rpmh_vrm_enable(const char *name, uint32_t mv, uint32_t mode) {
+    if (!name || !gCmdDb.va || !gRsc.va) return false;
+    const uint32_t addr = rpmhAddress(name);
+    if (!addr) return false;
+    if (gScmiLock) IOLockLock(gScmiLock);
+    const bool ok = rpmhWriteOne(addr + 0x00u, mv) &&
+                    rpmhWriteOne(addr + 0x08u, mode) &&
+                    rpmhWriteOne(addr + 0x04u, 1u);
+    if (gScmiLock) IOLockUnlock(gScmiLock);
+    return ok;
+}
+
 extern "C" void fuxi_cpufreq_display_power(bool on) {
     __atomic_store_n(&gDisplayOn, on, __ATOMIC_RELEASE);
     if (!gReady || gCpuStage < 2u || !gScmiLock || gDomains == 0u) return;

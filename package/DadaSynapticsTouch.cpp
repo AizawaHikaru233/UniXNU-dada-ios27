@@ -32,12 +32,15 @@ volatile uint32_t native_touch_irq_stats[4];
 void sm8750_gpu_input_boost(void) __attribute__((weak_import));
 void dada_cpu_input_boost(void) __attribute__((weak_import));
 void dada_cpu_launch_boost(uint32_t ms) __attribute__((weak_import));
+void dada_touch_display_power(bool on);
 }
 
 namespace {
 struct Window { IOMemoryMap *map; vm_offset_t va; };
 Window gTlmm, gGcc, gSe, gRsc, gCmdDb;
 uint64_t gCntFrq = 19200000ULL;
+volatile uint32_t gDisplayOn = 1u;
+volatile uint32_t gNeedResetOnWake = 0u;
 
 void (*volatile gTouchSink)(void *);
 void *volatile gTouchSinkContext;
@@ -681,10 +684,15 @@ done:
     if (sink) sink(gTouchSinkContext);
 }
 
-bool pollOnce() {
+bool pollOnce(bool *outBad = nullptr) {
+    // Hardware ATTN/INT pin (GPIO 162, active-low): skip SPI transaction when idle (high) to save power.
+    if (gpioGet(kPinInt)) return false;
     uint8_t code = 0;
     uint32_t len = 0;
-    if (!tcmRead(&code, &len)) return false;
+    if (!tcmRead(&code, &len)) {
+        if (outBad) *outBad = true;
+        return false;
+    }
     if (code == kStatusIdle) return false;
     ++gMessages;
     if (code == kReportTouch) {
@@ -778,13 +786,70 @@ void touchThread(void *, wait_result_t) {
 
     uint64_t nextLog = cntpct() + gCntFrq * 30ULL;
     uint64_t lastActive = cntpct();
+    uint64_t intStuckSince = 0ULL;
+    uint32_t consecBad = 0u;
     bool wasTouching = false;
+    bool wasDisplayOn = true;
     for (;;) {
+        const bool dispOn = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0u;
+        if (!dispOn) {
+            if (wasDisplayOn) {
+                wasDisplayOn = false;
+                if (wasTouching || native_touch_contacts != 0u) {
+                    uint8_t empty[1] = {0};
+                    publishContacts(empty, 0);
+                    wasTouching = false;
+                }
+            }
+            sleepMs(100);
+            continue;
+        }
+        if (!wasDisplayOn) {
+            wasDisplayOn = true;
+            lastActive = cntpct();
+            consecBad = 0u;
+            intStuckSince = 0ULL;
+            if (__atomic_exchange_n(&gNeedResetOnWake, 0u, __ATOMIC_ACQ_REL) != 0u) {
+                printf("[dada-touch] wake recovery: re-initializing S3910P\n");
+                (void)bringUp();
+            }
+        }
+
         bool hadActivity = false;
-        for (int n = 0; n < 32 && pollOnce(); ++n) {
+        bool hadBad = false;
+        for (int n = 0; n < 32 && pollOnce(&hadBad); ++n) {
             hadActivity = true;
         }
         const uint64_t now = cntpct();
+        if (hadActivity) {
+            consecBad = 0u;
+            intStuckSince = 0ULL;
+        } else if (hadBad) {
+            ++consecBad;
+        }
+        // Watchdog: if SPI repeatedly fails or INT stays stuck low >600ms without valid packets, auto-reset S3910P.
+        if (!hadActivity && !gpioGet(kPinInt)) {
+            if (intStuckSince == 0ULL) intStuckSince = now;
+        } else {
+            intStuckSince = 0ULL;
+        }
+        const bool intStuck = (intStuckSince != 0ULL) && ((now - intStuckSince) >= (gCntFrq * 6ULL) / 10ULL);
+        if (consecBad >= 10u || intStuck) {
+            printf("[dada-touch] watchdog recovery (bad=%u intStuck=%u): re-running bringUp\n",
+                   consecBad, intStuck ? 1u : 0u);
+            consecBad = 0u;
+            intStuckSince = 0ULL;
+            if (wasTouching || native_touch_contacts != 0u) {
+                uint8_t empty[1] = {0};
+                publishContacts(empty, 0);
+                wasTouching = false;
+            }
+            (void)bringUp();
+            lastActive = cntpct();
+            sleepMs(20);
+            continue;
+        }
+
         const bool touchingNow = (native_touch_contacts != 0u);
         if (hadActivity || touchingNow) {
             lastActive = now;
@@ -811,6 +876,13 @@ void touchThread(void *, wait_result_t) {
     }
 }
 }  // namespace
+
+extern "C" void dada_touch_display_power(bool on) {
+    __atomic_store_n(&gDisplayOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!on && gBadReads > 0u) {
+        __atomic_store_n(&gNeedResetOnWake, 1u, __ATOMIC_RELEASE);
+    }
+}
 
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
     gTouchSinkContext = context;

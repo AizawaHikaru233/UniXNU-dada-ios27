@@ -26,6 +26,10 @@ int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 bool dada_usb_is_plugged(void) __attribute__((weak_import));
 void dada_adsp_charger_probe(void);
+void dada_adsp_audio_set_callbacks(void (*on_state)(int up), void (*on_rx)(const uint8_t *data, uint32_t len));
+int dada_adsp_audio_send(const void *data, uint32_t len);
+int dada_adsp_audio_is_up(void);
+void dada_adsp_audio_poll(void);
 
 #include "FatVolume.h"
 #include "QcomGlink.h"
@@ -315,8 +319,10 @@ static QcomSmemPartition gPart = {};
 static QcomSmp2p gP2p = {};
 static QcomQmp gQmp = {};
 static QcomGlink gGlink = {};
+static IOLock *gGlinkLock = nullptr;
 static QcomGlinkChannel *gPmicCh = nullptr;
 static QcomGlinkChannel *gIpcrtrCh = nullptr;
+static QcomGlinkChannel *gAudioCh = nullptr;
 static struct qrtr_state gQrtr = {};
 static Sm8750Scm gScm = {};
 static QcomRpmhResource gLcx = {}, gLmx = {};
@@ -326,8 +332,12 @@ static volatile uint32_t gProbeStarted = 0;
 
 static uint8_t gGlinkStorage[16u * 512u];
 static uint8_t gIpcrtrStorage[8u * 4096u];
+static uint8_t gAudioStorage[8u * 4096u];
 static volatile bool gPmicUp = false;
 static volatile bool gIpcrtrUp = false;
+static volatile bool gAudioUp = false;
+static void (*volatile gAudioStateCb)(int up) = nullptr;
+static void (*volatile gAudioRxCb)(const uint8_t *data, uint32_t len) = nullptr;
 static bool gIpcrtrAnnounced = false;
 static volatile bool gNotifyPending = false;
 static uint32_t gLastSlaveVal = 0u;
@@ -817,7 +827,18 @@ static void servicePan() {
     }
 }
 
+static void audioStateCb(void *, QcomGlinkChannel *, int up) {
+    gAudioUp = (up != 0);
+    printf("[dada-adsp-chg] adsp_apps channel %s\n", up ? "UP" : "DOWN");
+    if (auto cb = __atomic_load_n(&gAudioStateCb, __ATOMIC_ACQUIRE)) cb(up);
+}
+
+static void audioRxCb(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t len) {
+    if (auto cb = __atomic_load_n(&gAudioRxCb, __ATOMIC_ACQUIRE)) cb(data, len);
+}
+
 static void serviceGlinkOnce() {
+    if (gGlinkLock) IOLockLock(gGlinkLock);
     if (!gGlink.rx.data) {
         uint32_t rxSz = 0;
         if (volatile uint8_t *rx = smemItem(kItemGlinkRx, &rxSz)) {
@@ -827,6 +848,7 @@ static void serviceGlinkOnce() {
     (void)qcom_glink_poll(&gGlink);
     pumpIpcrtrInit();
     if (gIpcrtrAnnounced) (void)qrtr_flush_hello_reply(&gQrtr);
+    if (gGlinkLock) IOLockUnlock(gGlinkLock);
 }
 
 static void readCrashReason(char *out, size_t cap) {
@@ -1293,6 +1315,7 @@ static void adspChargerThread(void *, wait_result_t) {
     }
     const QcomGlinkFifo tx = { &desc[1], &desc[0], txf, txSz };
     const QcomGlinkFifo rx = { &desc[3], &desc[2], nullptr, 0u };
+    gGlinkLock = IOLockAlloc();
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
     // Initialize QRTR state BEFORE opening IPCRTR so early ADSP HELLO packets are preserved.
     qrtr_init(&gQrtr, QRTR_LOCAL_NODE, qrtrSendCb, qrtrServerCb, nullptr);
@@ -1302,6 +1325,8 @@ static void adspChargerThread(void *, wait_result_t) {
     gIpcrtrCh = qcom_glink_channel(&gGlink, "IPCRTR", 4096u, 8u, gIpcrtrStorage, &kIpcrtrClient, nullptr, 0);
     static const QcomGlinkClient kPmicClient = { glinkStateCb, glinkRxCb };
     gPmicCh = qcom_glink_channel(&gGlink, "PMIC_RTR_ADSP_APPS", 512u, 16u, gGlinkStorage, &kPmicClient, nullptr, 1);
+    static const QcomGlinkClient kAudioClient = { audioStateCb, audioRxCb };
+    gAudioCh = qcom_glink_channel(&gGlink, "adsp_apps", 4096u, 8u, gAudioStorage, &kAudioClient, nullptr, 1);
 
     // 7. Main charger control loop
     uint32_t round = 0u;
@@ -1358,6 +1383,28 @@ static void adspChargerThread(void *, wait_result_t) {
 }
 
 } // namespace
+
+extern "C" void dada_adsp_audio_set_callbacks(void (*on_state)(int up), void (*on_rx)(const uint8_t *data, uint32_t len)) {
+    __atomic_store_n(&gAudioRxCb, on_rx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAudioStateCb, on_state, __ATOMIC_RELEASE);
+    if (gAudioUp && on_state) on_state(1);
+}
+
+extern "C" int dada_adsp_audio_is_up(void) {
+    return gAudioUp ? 1 : 0;
+}
+
+extern "C" void dada_adsp_audio_poll(void) {
+    serviceGlinkOnce();
+}
+
+extern "C" int dada_adsp_audio_send(const void *data, uint32_t len) {
+    if (!gAudioUp || !gAudioCh || !data || !len) return -1;
+    if (gGlinkLock) IOLockLock(gGlinkLock);
+    const int rc = qcom_glink_send(&gGlink, gAudioCh, data, len);
+    if (gGlinkLock) IOLockUnlock(gGlinkLock);
+    return rc;
+}
 
 extern "C" void dada_adsp_charger_probe(void) {
     if (__atomic_exchange_n(&gProbeStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
